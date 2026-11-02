@@ -41,8 +41,12 @@ def duration_seconds(path):
     return max(0.0, (os.path.getsize(path) - 44) / 32000.0)
 
 
-def silence_midpoints(path):
-    """Середины пауз в записи, в секундах, по возрастанию."""
+def silence_spans(path):
+    """Паузы в записи, как список (начало, конец) в секундах.
+
+    Незакрытая пауза (запись кончается тишиной) закрывается концом файла,
+    иначе её длительность потерялась бы при подсчёте речи.
+    """
     try:
         proc = subprocess.run(
             ["ffmpeg", "-nostdin", "-v", "info", "-i", path,
@@ -53,16 +57,35 @@ def silence_midpoints(path):
     except (OSError, subprocess.SubprocessError):
         return []
 
-    starts, points = [], []
+    spans, open_start = [], None
     for line in proc.stderr.splitlines():
         m = re.search(r"silence_start:\s*([0-9.]+)", line)
         if m:
-            starts.append(float(m.group(1)))
+            open_start = float(m.group(1))
             continue
         m = re.search(r"silence_end:\s*([0-9.]+)", line)
-        if m and starts:
-            points.append((starts.pop() + float(m.group(1))) / 2.0)
-    return sorted(points)
+        if m and open_start is not None:
+            spans.append((open_start, float(m.group(1))))
+            open_start = None
+    if open_start is not None:
+        spans.append((open_start, duration_seconds(path)))
+    return spans
+
+
+def silence_midpoints(path):
+    """Середины пауз в записи, в секундах, по возрастанию."""
+    return sorted((a + b) / 2.0 for a, b in silence_spans(path))
+
+
+def speech_seconds(path):
+    """Сколько в записи собственно речи: длительность минус паузы.
+
+    Нужно страховке облачного распознавания в dictate.fish: по этой цифре
+    видно, сколько символов должно было прийти, и обрезку видно сразу.
+    """
+    total = duration_seconds(path)
+    silent = sum(b - a for a, b in silence_spans(path))
+    return max(0.0, total - silent)
 
 
 def cut_points(total, chunk, points):
@@ -80,6 +103,10 @@ def cut_points(total, chunk, points):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--speech-seconds":
+        print("%.2f" % speech_seconds(sys.argv[2]))
+        return 0
+
     if len(sys.argv) != 4:
         sys.stderr.write("usage: dictate-split.py <in.wav> <outdir> <seconds>\n")
         return 2

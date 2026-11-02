@@ -81,6 +81,28 @@ ContentPage {
     }
 
     ContentSection {
+        icon: "mood"
+        title: Translation.tr("Text style")
+
+        ConfigSelectionArray {
+            currentValue: page.conf.EMOTION_MODE ?? "classic"
+            onSelected: newValue => page.setConf("EMOTION_MODE", newValue)
+            options: [
+                { displayName: Translation.tr("Plain text"), icon: "article", value: "classic" },
+                { displayName: Translation.tr("With emotions"), icon: "mood", value: "emotional" }
+            ]
+        }
+
+        StyledText {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            font.pixelSize: Appearance.font.pixelSize.small
+            color: Appearance.colors.colSubtext
+            text: Translation.tr("Emotions add punctuation, emphasis and a few emoji without changing the words. Needs a Gemini key; pinned per window or app in the dictation popup.")
+        }
+    }
+
+    ContentSection {
         icon: "tune"
         title: Translation.tr("Models and keys")
 

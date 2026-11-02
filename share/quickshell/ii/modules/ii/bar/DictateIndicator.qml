@@ -96,6 +96,35 @@ MouseArea {
                 value: (dictateRoot.dictation.lang || "ru").toUpperCase()
             }
 
+            // Режим текста: классика — как распознано; эмоции — Gemini
+            // расставляет ? ! … , регистр и эмодзи, не меняя слова
+            // (dictate.fish --set-mode). Применяется к текущей записи сразу.
+            RowLayout {
+                visible: dictateRoot.recording
+                spacing: 6
+
+                Repeater {
+                    model: [
+                        { label: Translation.tr("Plain text"), mode: "classic" },
+                        { label: Translation.tr("With emotions"), mode: "emotional" }
+                    ]
+
+                    delegate: RippleButton {
+                        required property var modelData
+                        readonly property bool active: (dictateRoot.dictation.mode || "classic") === modelData.mode
+
+                        buttonText: modelData.label
+                        colBackground: active ? Appearance.colors.colPrimary : Appearance.colors.colSecondaryContainer
+                        colBackgroundHover: active ? Appearance.colors.colPrimaryHover : Appearance.colors.colSecondaryContainerHover
+                        onClicked: Quickshell.execDetached([
+                            "whisper-dictate", "--set-mode", modelData.mode, "window",
+                            dictateRoot.dictation.targetAddr || "",
+                            dictateRoot.dictation.targetClass || ""
+                        ])
+                    }
+                }
+            }
+
             StyledPopupValueRow {
                 visible: dictateRoot.queued > 0
                 icon: "pending"

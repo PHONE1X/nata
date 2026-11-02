@@ -211,6 +211,20 @@ check "auto: неверный режим" not $S auto bogus
 check "auto cloud: без ключа OpenRouter — отказ" not $S auto cloud deepl
 check "auto cloud: неверный переводчик" not $S auto cloud yandex
 
+echo "== режим текста"
+check "режим: по умолчанию classic" test ($D --effective-mode "" "") = classic
+$D --set-mode emotional app "" telegram >/dev/null 2>&1
+check "режим: закреплён за приложением" test ($D --effective-mode 0xabc telegram) = emotional
+check "режим: чужое приложение — classic" test ($D --effective-mode 0xabc code) = classic
+$D --set-mode classic window 0xabc telegram >/dev/null 2>&1
+check "режим: окно важнее приложения" test ($D --effective-mode 0xabc telegram) = classic
+$D --set-mode auto window 0xabc telegram >/dev/null 2>&1
+check "режим: снятие с окна возвращает к приложению" test ($D --effective-mode 0xabc telegram) = emotional
+check "режим: неизвестный режим — отказ" not $D --set-mode loud app "" telegram
+check "режим: app без class — отказ" not $D --set-mode emotional app "" ""
+# Ключа Gemini в песочнице нет — режим эмоций обязан быстро сдаться, а не висеть.
+check "режим: без ключа Gemini эмоции не делаются" not $D --emotion "привет как дела" ru
+
 echo "== последний запуск"
 mkdir -p $HOME/.local/state/dictate
 printf '%s\n' \

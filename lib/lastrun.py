@@ -26,7 +26,9 @@ DEFAULT_LOG = "~/.local/state/dictate/dictate.log"
 TIMING = re.compile(
     r"TIMING:\s*audio\s+(?P<audio>[\d.]+)s\s*\|\s*whisper\s+(?P<whisper>[\d.]+)s"
     r"(?:\s*\((?P<rate>[\d.]+)x[^\)]*\))?\s*\|\s*translate\s+(?P<translate>[\d.]+)s"
-    r"\s*\|\s*total\s+(?P<total>[\d.]+)s\s*\|\s*stt\s+(?P<stt>.+?)\s*\|\s*lang\s+(?P<lang>\S+)")
+    r"(?:\s*\|\s*emotion\s+(?P<emotion>[\d.]+)s)?"
+    r"\s*\|\s*total\s+(?P<total>[\d.]+)s\s*\|\s*stt\s+(?P<stt>.+?)\s*\|\s*lang\s+(?P<lang>\S+)"
+    r"(?:\s*\|\s*mode\s+(?P<mode>\S+))?")
 CHUNK = re.compile(r"cloud chunk \d+/\d+ failed \((?P<detail>.*?)\)\s*(?:—|-|$)")
 
 
@@ -102,7 +104,16 @@ def describe(data):
             speed = f", {audio:.0f} с речи за {whisper:.1f} с ({audio / whisper:.0f}× быстрее)"
     except (TypeError, ValueError):
         pass
-    return f"Последний раз: {where}{speed}."
+    # Режим текста — чтобы в окне настройки было видно, почему текст пришёл с
+    # эмодзи (или почему их нет, хотя режим включён: значит не ответил Gemini).
+    mode = ""
+    if timing.get("mode") == "emotional":
+        mode = ", режим эмоций"
+        try:
+            mode += f" (подготовка {float(timing['emotion']):.1f} с)"
+        except (TypeError, ValueError, KeyError):
+            pass
+    return f"Последний раз: {where}{speed}{mode}."
 
 
 def main():
