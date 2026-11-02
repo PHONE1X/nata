@@ -91,7 +91,8 @@
 # 6. ДВА РЕЖИМА ТЕКСТА: КЛАССИКА И ЭМОЦИИ.
 #    Классика — ровно то, что вернул распознаватель (и переводчик, если язык
 #    окна не русский). Эмоции — тот же текст, но перед вставкой его один раз
-#    проходит Gemini: расставляет ? ! … , регистр для нажима и 1–3 уместных
+#    проходит языковая модель (OpenRouter/DeepSeek, резерв — бесплатная):
+#    расставляет ? ! … , регистр для нажима и 1–3 уместных
 #    эмодзи. Слова, порядок и смысл менять запрещено промптом, а ответ, который
 #    выбился из исходной длины, не принимается (см. dictate_emotion).
 #    Режим закрепляется за окном/приложением так же, как язык:
@@ -255,6 +256,20 @@ set -g EMOTION_MODE_DEFAULT (wd_conf EMOTION_MODE classic)
 if not contains -- $EMOTION_MODE_DEFAULT $DICTATE_MODES
     set -g EMOTION_MODE_DEFAULT classic
 end
+
+# Чем расставляются эмоции. "auto" — OpenRouter (ключ берётся из Nata или из
+# авторизации OpenCode), если ключа нет — Gemini. "openrouter"/"gemini" —
+# принудительно конкретный бэкенд. Модель OpenRouter: по умолчанию DeepSeek
+# V4.1 Flash — на короткой фразе это доли копейки; для нулевого баланса можно
+# поставить бесплатную с суффиксом ":free" (EMOTION_MODEL=google/gemma-4-31b-it:free).
+set -g EMOTION_PROVIDER (wd_conf EMOTION_PROVIDER auto)
+if not contains -- $EMOTION_PROVIDER auto openrouter gemini
+    set -g EMOTION_PROVIDER auto
+end
+set -g EMOTION_MODEL (wd_conf EMOTION_MODEL deepseek/deepseek-v4.1-flash-1017)
+# Бесплатная модель на случай, если основная не ответила или кончился баланс:
+# у неё свой дневной лимит, но зато нулевая цена.
+set -g EMOTION_MODEL_FALLBACK (wd_conf EMOTION_MODEL_FALLBACK nvidia/nemotron-3.5-lightning:free)
 
 # ── распознавание ───────────────────────────────────────────────────────────
 # Подсказка распознавателю: термины, которые иначе превращаются в кашу
@@ -1121,7 +1136,7 @@ end
 # ──────────────────────── режим «эмоции» (текст) ───────────────────────────
 
 function dictate_emotion_prompt --argument-names lang
-    # Инструкция для Gemini. Главное — запретить переписывать: задача модели
+    # Инструкция для модели. Главное — запретить переписывать: задача модели
     # только добавить интонацию, а не «улучшить» текст. Иначе надиктованное
     # «я устал» вернётся как «Я сегодня совсем вымотался» — это будет уже не
     # диктовка, а сочинение, и вставлять такое в чужой чат нельзя.
@@ -1137,17 +1152,110 @@ function dictate_emotion_prompt --argument-names lang
     end
 end
 
-function dictate_gemini_generate --argument-names instruction text temperature
-    # Один короткий запрос к Gemini «текст → текст»: ключ из того же кейринга,
-    # что у перевода (geminiDictation, иначе общий gemini), модель из настроек.
-    # Свои ретраи проще, чем тащить сюда всю логику dictate_translate: у этой
-    # задачи нет DeepL и локальных бэкендов, а при неудаче текст просто
-    # остаётся классическим — терять его нельзя ни при каких ошибках.
+function dictate_emotion_key --argument-names backend
+    # Ключ для режима «эмоции». Порядок источников:
+    #   1. EMOTION_API_KEY в окружении — отладка или разовый чужой ключ;
+    #   2. кейринг Nata: .apiKeys.emotion, затем «родной» ключ провайдера
+    #      (.apiKeys.openrouter / .apiKeys.gemini);
+    #   3. авторизация OpenCode (~/.local/share/opencode/auth.json): ключ там
+    #      уже есть и обновляется самим OpenCode, поэтому не надо держать
+    #      вторую копию того же секрета в libsecret, которая тихо устареет.
+    # Печатает ключ и возвращает 0; 1 — ключа нет.
+    if test -n "$EMOTION_API_KEY"
+        printf '%s' $EMOTION_API_KEY
+        return 0
+    end
     set -l secret (dictate_secrets | string collect)
-    set -l api_key (echo "$secret" | jq -r '.apiKeys.geminiDictation // .apiKeys.gemini // empty' 2>/dev/null)
-    # 2 — «ключа нет» (отличается от 1 «попробовал и не вышло»), чтобы вызывающий
-    # сказал об этом человеку один раз, а не молча вставлял классику вечно.
-    test -n "$api_key"; or return 2
+    set -l key ""
+    if test "$backend" = gemini
+        set key (echo "$secret" | jq -r '.apiKeys.emotion // .apiKeys.geminiDictation // .apiKeys.gemini // empty' 2>/dev/null)
+    else
+        set key (echo "$secret" | jq -r '.apiKeys.emotion // .apiKeys.openrouter // empty' 2>/dev/null)
+    end
+    if test -n "$key"
+        printf '%s' "$key"
+        return 0
+    end
+    set -l auth (wd_conf OPENCODE_AUTH ~/.local/share/opencode/auth.json)
+    if test -r "$auth"
+        set -l name openrouter
+        test "$backend" = gemini; and set name google
+        set key (jq -r --arg n "$name" '.[$n].key // empty' $auth 2>/dev/null)
+        if test -n "$key"
+            printf '%s' "$key"
+            return 0
+        end
+    end
+    return 1
+end
+
+function dictate_openrouter_generate --argument-names key instruction text
+    # OpenRouter, обычный /chat/completions. Модель по умолчанию — DeepSeek
+    # V4.1 Flash: на короткой фразе это доли копейки, и он заметно лучше
+    # слушается «ничего не переписывай», чем бесплатные модели. Бесплатную
+    # можно поставить в EMOTION_MODEL (имя с суффиксом :free), если денег
+    # на балансе нет вовсе.
+    set -l endpoint (wd_conf EMOTION_ENDPOINT https://openrouter.ai/api/v1/chat/completions)
+    set -l models $EMOTION_MODEL $EMOTION_MODEL_FALLBACK
+    set -l started (date +%s)
+    for m in $models
+        test -n "$m"; or continue
+        set -l base (jq -n --arg m "$m" --arg i "$instruction" --arg t "$text" \
+            '{model: $m, messages: [{role: "system", content: $i}, {role: "user", content: $t}], temperature: 0.6, max_tokens: 600}' 2>/dev/null)
+        test -n "$base"; or continue
+        # Сначала просим МОЛЧА: у «думающих» моделей иначе весь лимит уходит на
+        # reasoning, а content приходит пустым (проверено на DeepSeek V4.1
+        # Flash: 300 токенов размышлений и ноль текста, 0.3 с впустую).
+        # Модель, которая такого параметра не знает, ответит 400 — тогда
+        # переспрашиваем без него.
+        set -l ask_without_reasoning true
+        for attempt in 1 2 3
+            if test (math (date +%s) - $started) -ge 10
+                dictate_log "emotion: no answer within 10s — plain text"
+                return 1
+            end
+            set -l payload "$base"
+            if test "$ask_without_reasoning" = true
+                set payload (echo "$base" | jq -c '. + {reasoning: {enabled: false}}' 2>/dev/null)
+            end
+            set -l response (curl -s --max-time 12 "$endpoint" \
+                -H "Authorization: Bearer $key" \
+                -H "Content-Type: application/json" \
+                -H "HTTP-Referer: https://github.com/PHONE1X/nata" \
+                -H "X-Title: Nata dictation" \
+                -X POST -d "$payload" 2>/dev/null)
+            set -l out (echo "$response" | jq -r '.choices[0].message.content // empty' 2>/dev/null)
+            if test -n "$out"
+                printf '%s' "$out"
+                return 0
+            end
+            set -l err_code (echo "$response" | jq -r '.error.code // empty' 2>/dev/null)
+            set -l err_msg (echo "$response" | jq -r '.error.message // empty' 2>/dev/null | string sub -l 160)
+            dictate_log "emotion: openrouter $m attempt $attempt failed (code=$err_code $err_msg)"
+            if test "$err_code" = 400; and string match -qi '*reasoning*' -- "$err_msg"; and test "$ask_without_reasoning" = true
+                set ask_without_reasoning false
+                continue
+            end
+            # 401 — ключ не тот: ни повтор, ни другая модель не помогут.
+            # 402 — пустой баланс: бесплатная модель из $EMOTION_MODEL_FALLBACK
+            # всё ещё может отработать, поэтому не сдаёмся, а идём дальше.
+            if test "$err_code" = 401
+                return 1
+            end
+            if test "$err_code" = 402
+                break
+            end
+            sleep 0.4
+        end
+    end
+    return 1
+end
+
+function dictate_gemini_generate --argument-names key instruction text temperature
+    # Один короткий запрос к Gemini «текст → текст». Ключ приходит готовым
+    # (см. dictate_emotion_key), модель — из настроек Nata.
+    test -n "$key"; or return 2
+    set -l secret (dictate_secrets | string collect)
     set -l model (echo "$secret" | jq -r '.apiKeys.geminiDictationModel // empty' 2>/dev/null)
     # "__auto__" — та же настройка «модель выбирается сама», что у перевода;
     # здесь достаточно дефолта, отдельный запрос списка моделей не нужен:
@@ -1174,7 +1282,7 @@ function dictate_gemini_generate --argument-names instruction text temperature
             end
             set -l response (curl -s --max-time 10 \
                 "$endpoint/$try_model:generateContent" \
-                -H "x-goog-api-key: $api_key" \
+                -H "x-goog-api-key: $key" \
                 -H "Content-Type: application/json" \
                 -X POST -d "$payload" 2>/dev/null)
             set -l out (echo "$response" | jq -r '.candidates[0].content.parts[0].text // empty' 2>/dev/null)
@@ -1202,16 +1310,29 @@ end
 
 function dictate_emotion --argument-names text lang
     # «Эмоциональный» режим: текст уже распознан (и, если нужно, переведён),
-    # теперь модель добавляет интонацию. Защита от переписывания — по длине:
-    # эмодзи и знаки добавляют проценты, а не разы, поэтому выброс за пределы
-    # 75…190 % от исходной длины означает, что модель начала сочинять или
-    # оборвалась. Такой ответ не берём: вставится классический текст, а он
-    # всегда правильный.
-    set -l out (dictate_gemini_generate (dictate_emotion_prompt "$lang") "$text" 0.7 | string collect)
-    set -l rc $status
-    if test $rc -eq 2
-        # Ключа Gemini нет — режим работать не может. Сказать об этом один раз
-        # в час: молчаливая подмена на классику выглядит как «режим не работает».
+    # теперь модель добавляет интонацию. Провайдер — EMOTION_PROVIDER
+    # (auto → OpenRouter, если есть ключ, иначе Gemini). Защита от
+    # переписывания — по длине: эмодзи и знаки добавляют проценты, а не разы,
+    # поэтому выброс за пределы 75…190 % означает, что модель сочиняет или
+    # оборвалась. Такой ответ не берём: вставится классический текст.
+    set -l provider $EMOTION_PROVIDER
+    set -l key ""
+    if test "$provider" = auto
+        set key (dictate_emotion_key openrouter)
+        if test -n "$key"
+            set provider openrouter
+        else
+            set key (dictate_emotion_key gemini)
+            if test -n "$key"
+                set provider gemini
+            end
+        end
+    else
+        set key (dictate_emotion_key "$provider")
+    end
+    if test -z "$key"
+        # Ключа нет — режим работать не может. Сказать об этом один раз в час:
+        # молчаливая подмена на классику выглядит как «режим не работает».
         set -l stamp $DICT_DIR/emotion_nokey_stamp
         set -l now (date +%s)
         set -l last 0
@@ -1219,12 +1340,26 @@ function dictate_emotion --argument-names text lang
         string match -qr '^[0-9]+$' -- "$last"; or set last 0
         if test (math "$now - $last") -gt 3600
             echo $now > $stamp 2>/dev/null
-            notify-send "Диктовка: режим эмоций" "Ключ Gemini не задан — вставлен обычный текст.\nДобавь ключ в настройках Nata: API keys → Gemini."
+            notify-send "Диктовка: режим эмоций" "Нет ключа для эмоций (OpenRouter или Gemini) — вставлен обычный текст."
         end
-        dictate_log "emotion: no Gemini key in keyring — plain text inserted"
+        dictate_log "emotion: no API key for provider $provider — plain text inserted"
         return 1
     end
-    test -n "$out"; or return 1
+
+    set -l raw ""
+    set -l rc 1
+    switch "$provider"
+        case gemini
+            set raw (dictate_gemini_generate "$key" (dictate_emotion_prompt "$lang") "$text" 0.7)
+            set rc $status
+        case '*'
+            set raw (dictate_openrouter_generate "$key" (dictate_emotion_prompt "$lang") "$text")
+            set rc $status
+    end
+    set -l out (string collect -- $raw)
+    if test $rc -ne 0; or test -z "$out"
+        return 1
+    end
     # Обёртки, которыми модель иногда грешит: кавычки вокруг ответа и ```-блок.
     set out (string trim -- "$out" \
         | string replace -r '^```[a-zA-Z]*\n?' '' \
@@ -2108,7 +2243,7 @@ function dictate_process_job --argument-names job
     set -l t_translate (date +%s.%N)
 
     # Эмоции — ПОСЛЕ перевода: модель работает уже с текстом на языке окна, и
-    # эмодзи/знаки не мешают переводчику. Если Gemini не ответил или ответ
+    # эмодзи/знаки не мешают переводчику. Если модель не ответила или ответ
     # похож на переписанный, text остаётся классическим — диктовка никогда не
     # теряется из-за необязательного украшения.
     if test "$mode" = emotional

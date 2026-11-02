@@ -98,7 +98,7 @@ ContentPage {
             wrapMode: Text.Wrap
             font.pixelSize: Appearance.font.pixelSize.small
             color: Appearance.colors.colSubtext
-            text: Translation.tr("Emotions add punctuation, emphasis and a few emoji without changing the words. Needs a Gemini key; pinned per window or app in the dictation popup.")
+            text: Translation.tr("Emotions add punctuation, emphasis and a few emoji without changing the words. Uses OpenRouter (DeepSeek, with a free model as fallback) or Gemini; pinned per window or app in the dictation popup.")
         }
     }
 
