@@ -17,13 +17,10 @@ STT_CLOUD_DEFAULT = "openai/gpt-4o-transcribe"
 # Как STT_DEFAULT в bin/whisper-dictate: без настройки распознавание идёт в облако.
 STT_CLOUD_DEFAULT_FULL = f"openrouter:{STT_CLOUD_DEFAULT}"
 KEY_SLOTS = [
-    ("openrouter", "OpenRouter", "распознавание в облаке и перевод"),
-    ("deepl", "DeepL", "перевод"),
-    ("gemini", "Google Gemini", "перевод"),
+    ("openrouter", "OpenRouter", "распознавание в облаке и эмоции"),
+    ("gemini", "Google Gemini", "эмоции, если OpenRouter не отвечает"),
 ]
-TRANSLATE_CHOICES = [("deepl", "DeepL"), ("gemini", "Google Gemini"), ("local", "Локально (OPUS-MT или Ollama)")]
 DEFAULT_MODEL_DIR = "~/.local/share/whisper-dictate/models"
-DEFAULT_MT_DIR = "~/.local/share/whisper-dictate/mt-models"
 # Совпадают с WHISPER_MODELS в lib/engines.py.
 WHISPER_CHOICES = [
     ("ggml-large-v3-turbo.bin", "large-v3-turbo — лучший выбор: точно и быстро"),
@@ -37,7 +34,6 @@ VAD_NAME = "ggml-silero-v5.1.2.bin"
 ACCEL_TITLES = {"vulkan": "Vulkan", "hip": "ROCm (AMD)", "cuda": "CUDA (NVIDIA)", "cpu": "процессор"}
 ACCEL_CHOICES = [("auto", "Авто"), ("vulkan", "Vulkan"), ("hip", "ROCm (AMD)"), ("cuda", "CUDA (NVIDIA)"),
                  ("cpu", "Процессор")]
-OLLAMA_CHOICES = [("vulkan", "Vulkan"), ("rocm", "ROCm (AMD)"), ("cuda", "CUDA (NVIDIA)"), ("cpu", "Процессор")]
 QS_TARGETS = [
     ("standalone", "Отдельный виджет", "Самостоятельный индикатор. Запуск: qs -c whisper-dictate"),
     ("ii", "Logical Impulse (ii)", "Кнопка в баре и пункт «Диктовка» в настройках. После установки перезапустите Quickshell."),
@@ -145,7 +141,6 @@ class Settings(Gtk.ApplicationWindow):
     def build_pages(self):
         self.add_page("auto", "Автонастройка", self.auto_page())
         self.add_page("recognition", "Распознавание", self.recognition_page())
-        self.add_page("translation", "Перевод", self.translation_page())
         self.add_page("keys", "API-ключи", self.keys_page())
         self.add_page("hotkey", "Горячая клавиша", self.hotkey_page())
         self.add_page("integrations", "Quickshell", self.integrations_page())
@@ -296,7 +291,7 @@ class Settings(Gtk.ApplicationWindow):
         page = box(10)
         page.append(heading("Автонастройка"))
         page.append(hint("Одно нажатие — и Nata сама выбирает самый быстрый вариант под ваше железо: "
-                         "ускоритель, модель распознавания, перевод. Нужные пакеты ставятся, модели "
+                         "ускоритель и модель распознавания. Нужные пакеты ставятся, модели "
                          "скачиваются. Дальше всё можно поменять вручную на остальных страницах."))
         rc, out = setup("plan")
         plan = dict(line.split(" ", 1) for line in out.splitlines() if " " in line) if rc == 0 else {}
@@ -346,9 +341,9 @@ class Settings(Gtk.ApplicationWindow):
             label.add_css_class("warning")
 
     def auto_start(self, _button):
-        dialog = Gtk.AlertDialog(message="Где распознавать и переводить?",
+        dialog = Gtk.AlertDialog(message="Где распознавать речь?",
                                  detail="На этом компьютере — бесплатно и без интернета, всё скачается само.\n"
-                                        "В облаке — нужны ключи (OpenRouter с балансом от $0.50, DeepL или Gemini); "
+                                        "В облаке — нужен ключ OpenRouter с балансом от $0.50; "
                                         "локальная модель всё равно скачается про запас.",
                                  buttons=["Отмена", "В облаке", "На этом компьютере"],
                                  cancel_button=0, default_button=2)
@@ -394,55 +389,22 @@ class Settings(Gtk.ApplicationWindow):
         openrouter.set_property("placeholder-text", "сохранён — можно не вводить" if "openrouter" in saved
                                 else "ключ OpenRouter")
         page.append(row(Gtk.Label(label="Ключ OpenRouter", xalign=0, width_chars=16), openrouter))
-        page.append(heading("Перевод"))
-        choices = [("deepl", "DeepL"), ("gemini", "Google Gemini"), ("local", "Локально (OPUS-MT, без ключа)")]
-        buttons, group = [], None
-        for value, label in choices:
-            radio = Gtk.CheckButton(label=label, group=group, active=value == "deepl")
-            group = group or radio
-            buttons.append((value, radio))
-            page.append(radio)
-        key_label = Gtk.Label(xalign=0, width_chars=16)
-        key = Gtk.PasswordEntry(show_peek_icon=True, hexpand=True)
-        key_row = row(key_label, key)
-        page.append(key_row)
         error = Gtk.Label(xalign=0, wrap=True)
         error.add_css_class("error")
-
-        def provider():
-            return next(value for value, radio in buttons if radio.get_active())
-
-        def update(*_args):
-            prov = provider()
-            key_row.set_visible(prov != "local")
-            key_label.set_text(f"Ключ {dict(choices)[prov]}" if prov != "local" else "")
-            key.set_text("")
-            error.set_text("")
-            key.set_property("placeholder-text", "сохранён — можно не вводить" if prov in saved
-                             else f"ключ {dict(choices)[prov]}")
-
-        for _value, radio in buttons:
-            radio.connect("toggled", update)
-        update()
         page.append(error)
 
         def confirm(_b):
-            prov = provider()
-            entered = {"openrouter": openrouter.get_text().strip()}
-            if prov != "local":
-                entered[prov] = key.get_text().strip()
-            missing = [slot for slot, value in entered.items() if not value and slot not in saved]
-            if missing:
-                error.set_text("Нужен ключ: " + ", ".join(missing))
+            entered = openrouter.get_text().strip()
+            if not entered and "openrouter" not in saved:
+                error.set_text("Нужен ключ: openrouter")
                 return
-            for slot, value in entered.items():
-                if value:
-                    rc, out = setup("key", slot, stdin=value)
-                    if rc:
-                        error.set_text(f"Не удалось сохранить ключ {slot}: {out}")
-                        return
+            if entered:
+                rc, out = setup("key", "openrouter", stdin=entered)
+                if rc:
+                    error.set_text(f"Не удалось сохранить ключ openrouter: {out}")
+                    return
             win.close()
-            self.run_job(["auto", "cloud", prov], self.auto_done)
+            self.run_job(["auto", "cloud"], self.auto_done)
 
         cancel = Gtk.Button(label="Отмена")
         cancel.connect("clicked", lambda _b: win.close())
@@ -620,159 +582,6 @@ class Settings(Gtk.ApplicationWindow):
         elif picked:
             self.write_conf("MODEL", picked)
         self.say("Распознавание сохранено.")
-
-    # ───────────────────────────── перевод ────────────────────────────────
-
-    def translation_page(self):
-        page = box(10)
-        current = effective(self.conf, "TRANSLATE_PROVIDER", "dictationProvider") or "gemini"
-        self.translate_buttons = []
-        group = None
-        page.append(heading("Провайдер перевода"))
-        page.append(hint("Перевод нужен, когда раскладка не русская."))
-        for value, label in TRANSLATE_CHOICES:
-            button = Gtk.CheckButton(label=label, group=group, active=value == current)
-            group = group or button
-            self.translate_buttons.append((value, button))
-            page.append(button)
-        self.gemini_model = Gtk.Entry(text=effective(self.conf, "GEMINI_MODEL", "geminiDictationModel"),
-                                      hexpand=True, placeholder_text="__auto__ — выбрать модель автоматически")
-        page.append(row(Gtk.Label(label="Модель Gemini", xalign=0, width_chars=16), self.gemini_model))
-        page.append(hint("Ключи DeepL и Gemini — на странице «API-ключи»."))
-
-        local = stored("dictationLocalModel")
-        page.append(heading("Локальный перевод: чем переводить"))
-        self.local_opus = Gtk.CheckButton(label="OPUS-MT — на процессоре, быстро, только русский ↔ английский",
-                                          active=not local.startswith("ollama:"))
-        self.local_ollama = Gtk.CheckButton(label="Ollama — языковая модель на видеокарте, любые языки",
-                                            group=self.local_opus, active=local.startswith("ollama:"))
-        page.append(self.local_opus)
-        page.append(self.local_ollama)
-
-        page.append(heading("OPUS-MT"))
-        self.mt_dir, dir_row = self.folder_row(
-            os.path.expanduser(self.conf.get("MT_MODEL_DIR") or DEFAULT_MT_DIR), self.save_mt_dir)
-        page.append(row(Gtk.Label(label="Папка моделей", xalign=0, width_chars=16), dir_row))
-        self.mt_rows = {}
-        for key, title, action in (("zle-en", "Русский → английский (240 МБ)", "Скачать"),
-                                   ("en-zle", "Английский → русский (240 МБ)", "Скачать"),
-                                   ("engine", "Движок ctranslate2", "Установить")):
-            state = Gtk.Label(xalign=0, hexpand=True)
-            button = Gtk.Button(label=action)
-            button.connect("clicked", self.run_mt, key)
-            self.mt_rows[key] = (state, button)
-            page.append(row(Gtk.Label(label=title, xalign=0, width_chars=30), state, button))
-
-        page.append(heading("Ollama"))
-        self.ollama_state = Gtk.Label(xalign=0, wrap=True)
-        page.append(self.ollama_state)
-        rc, out = setup("gpu")
-        recommended = {"vulkan": "vulkan", "cuda": "cuda"}.get(
-            dict(line.split(" ", 1) for line in out.splitlines() if " " in line).get("recommended"), "cpu")
-        self.ollama_variants = [value for value, _title in OLLAMA_CHOICES]
-        self.ollama_variant = Gtk.DropDown.new_from_strings([title for _value, title in OLLAMA_CHOICES])
-        self.ollama_variant.set_selected(self.ollama_variants.index(recommended))
-        self.ollama_install = Gtk.Button(label="Установить Ollama")
-        self.ollama_install.connect("clicked", lambda _b: self.run_job(
-            ["ollama", "install", self.ollama_variants[self.ollama_variant.get_selected()]],
-            lambda _ok: self.refresh_ollama()))
-        page.append(row(Gtk.Label(label="Ускоритель", xalign=0, width_chars=16), self.ollama_variant,
-                        self.ollama_install))
-        self.ollama_names = []
-        self.ollama_models = Gtk.DropDown.new_from_strings(["—"])
-        self.ollama_models.set_hexpand(True)
-        page.append(row(Gtk.Label(label="Модель", xalign=0, width_chars=16), self.ollama_models))
-        self.ollama_pull_name = Gtk.Entry(hexpand=True, placeholder_text="например hunyuan-mt:7b или qwen2.5:7b")
-        pull = Gtk.Button(label="Скачать модель")
-        pull.connect("clicked", self.pull_ollama)
-        page.append(row(Gtk.Label(label="Скачать", xalign=0, width_chars=16), self.ollama_pull_name, pull))
-        self.ollama_current = local.split(":", 1)[1] if local.startswith("ollama:") else ""
-
-        page.append(heading("Дополнительно"))
-        self.translate_script, script_row = self.file_row(
-            self.conf.get("TRANSLATE_SCRIPT") or os.path.expanduser("~/.config/quickshell/ii/scripts/ai/local-translate.sh"),
-            "/путь/к/local-translate.sh")
-        page.append(row(Gtk.Label(label="Скрипт перевода", xalign=0, width_chars=16), script_row))
-
-        save = Gtk.Button(label="Сохранить перевод", halign=Gtk.Align.START, margin_top=8)
-        save.add_css_class("suggested-action")
-        save.connect("clicked", self.save_translate)
-        page.append(save)
-        self.refresh_mt()
-        self.refresh_ollama()
-        return page
-
-    def save_mt_dir(self):
-        if self.write_conf("MT_MODEL_DIR", self.mt_dir.get_text().strip()):
-            self.refresh_mt()
-
-    def refresh_mt(self):
-        rc, out = setup("mt", "status")
-        states = {line.split(" ")[0]: line.split(" ")[1] for line in out.splitlines() if " " in line}
-        for key, (state, button) in self.mt_rows.items():
-            ok = states.get(key) == "ok"
-            state.set_text("установлено" if ok else ("нет" if rc == 0 else "не удалось проверить"))
-            button.set_visible(not ok)
-
-    def run_mt(self, _button, key):
-        if self.mt_dir.get_text().strip() != os.path.expanduser(self.conf.get("MT_MODEL_DIR") or DEFAULT_MT_DIR):
-            if not self.write_conf("MT_MODEL_DIR", self.mt_dir.get_text().strip()):
-                return
-        self.run_job(["mt", "engine"] if key == "engine" else ["mt", "download", key], lambda _ok: self.refresh_mt())
-
-    def refresh_ollama(self):
-        rc, out = setup("ollama", "status")
-        info, models = {}, []
-        for line in out.splitlines():
-            parts = line.split(" ")
-            if parts[0] == "model" and len(parts) >= 3:
-                models.append((parts[1], int(parts[2])))
-            elif parts[0] == "variant" and len(parts) >= 3:
-                info[f"variant-{parts[1]}"] = parts[2]
-            elif len(parts) >= 2:
-                info[parts[0]] = parts[1]
-        variants = [v for v in ("vulkan", "rocm", "cuda") if info.get(f"variant-{v}") == "ok"]
-        if info.get("installed") != "yes":
-            text = "Ollama не установлена. Выберите ускоритель и нажмите «Установить Ollama»."
-        elif info.get("service") != "up":
-            text = "Ollama установлена, но служба не запущена. «Установить Ollama» включит её."
-        else:
-            text = f"Ollama работает, ускоритель: {', '.join(variants) or 'процессор'}, моделей: {len(models)}."
-        self.ollama_state.set_text(text)
-        self.ollama_install.set_label("Добавить ускоритель" if info.get("service") == "up" else "Установить Ollama")
-        self.ollama_names = [name for name, _size in models]
-        labels = [f"{name}  ({size / 1e9:.1f} ГБ)" for name, size in models] or ["нет моделей"]
-        self.ollama_models.set_model(Gtk.StringList.new(labels))
-        if self.ollama_current in self.ollama_names:
-            self.ollama_models.set_selected(self.ollama_names.index(self.ollama_current))
-
-    def pull_ollama(self, _button):
-        name = self.ollama_pull_name.get_text().strip()
-        if not name:
-            self.say("Впишите имя модели Ollama.")
-            return
-        self.ollama_current = name if ":" in name else f"{name}:latest"
-        self.run_job(["ollama", "pull", name], lambda _ok: self.refresh_ollama())
-
-    def save_translate(self, _button):
-        chosen = next(value for value, button in self.translate_buttons if button.get_active())
-        self.save_setting("TRANSLATE_PROVIDER", "dictationProvider", chosen)
-        gemini = self.gemini_model.get_text().strip()
-        if gemini:
-            self.save_setting("GEMINI_MODEL", "geminiDictationModel", gemini)
-        if self.local_ollama.get_active():
-            index = self.ollama_models.get_selected()
-            if 0 <= index < len(self.ollama_names):
-                self.save_setting("", "dictationLocalModel", f"ollama:{self.ollama_names[index]}")
-            elif chosen == "local":
-                self.say("Для Ollama выберите или скачайте модель.")
-                return
-        else:
-            self.save_setting("", "dictationLocalModel", "marian:opus-tc-big")
-        script = self.translate_script.get_text().strip()
-        if script:
-            self.write_conf("TRANSLATE_SCRIPT", script)
-        self.say("Перевод сохранён.")
 
     def keys_page(self):
         page = box(12)

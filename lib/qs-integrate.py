@@ -40,10 +40,6 @@ PERSIST_BLOCK = """property JsonObject dictation: JsonObject {
     property string target: ""
     property string targetAddr: ""
     property string targetClass: ""
-    property string lang: ""
-    property string langPinned: ""
-    property string mode: ""
-    property string modePinned: ""
     property list<var> queue: []
 }"""
 

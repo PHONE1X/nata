@@ -1,7 +1,7 @@
 #!/usr/bin/env fish
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Голосовая диктовка: запись → whisper.cpp → (опционально) перевод → вставка.
+# Голосовая диктовка: запись → whisper.cpp → (опционально) эмоции → вставка.
 #
 # Скрипт — переключатель: первый запуск начинает запись, второй останавливает
 # её и ставит задание в очередь на распознавание. Висит на SUPER+U и на кнопке
@@ -18,16 +18,12 @@
 #    следующая запись, фокус возвращается назад — вырывать пользователя из
 #    активной диктовки нельзя.
 #
-# 2. ЯЗЫК ВЫВОДА = РАСКЛАДКА ОКНА-ПОЛУЧАТЕЛЯ.
-#    Раскладка отслеживается всё время записи, но засчитывается только пока
-#    сфокусировано само окно-получатель. Причина: hyprland-per-window-layout
-#    держит для каждого окна свою запомненную раскладку, поэтому «раскладка
-#    прямо сейчас» в чужом окне ничего не говорит о том, на каком языке нужен
-#    текст. Итог: начал диктовать в VS Code на русской, переключил на
-#    английскую — приедет английский; ушёл по ходу записи в Telegram (там своя
-#    русская) — на выбор языка это уже не влияет.
-#    Раскладку перебивает закреплённый язык (--set-lang, из попапа):
-#    закрепление за окном важнее закрепления за приложением.
+# 2. ТЕКСТ ВСЕГДА РУССКИЙ.
+#    Раньше язык вывода брался из раскладки окна-получателя: английская
+#    раскладка означала «переведи мою русскую речь на английский», и диктовка
+#    периодически вставляла целиком английский текст просто потому, что в
+#    окне была включена английская раскладка. Перевод вырезан 18.11.2026:
+#    распознанный текст вставляется как есть, без выбора языка.
 #
 # 3. ОЧЕРЕДЬ.
 #    Новую запись можно начать, не дожидаясь, пока обработается предыдущая.
@@ -70,7 +66,6 @@
 #
 # Подкоманды (скрипт переизобретает себя же — см. комментарий у $SELF):
 #   whisper-dictate                  — переключатель записи (то, что на SUPER+U)
-#   whisper-dictate --watch DIR ADDR — следить за раскладкой окна-получателя
 #   whisper-dictate --sync [DELAY]   — пересчитать состояние индикатора в баре
 #                                   (чинит зависший спиннер, если такое случится)
 #   whisper-dictate --cancel [WHAT]  — отмена: recording (выбросить текущую
@@ -80,31 +75,7 @@
 #   whisper-dictate --run-pending-watcher — следить за $PENDING_DIR (см. пункт 4
 #                                   выше); запускается сам собой, руками не
 #                                   нужно
-#   whisper-dictate --set-lang LANG SCOPE ADDR CLASS — закрепить язык вывода
-#                                   (auto|ru|en|uk|de) за окном (SCOPE=window)
-#                                   или приложением (SCOPE=app); вызывается из
-#                                   попапа диктовки. Применяется сразу к
-#                                   текущей записи и к заданиям в очереди.
-#   whisper-dictate --effective-lang ADDR CLASS KEYMAP — какой язык получит
-#                                   окно (закрепление или раскладка)
 #
-# 6. ДВА РЕЖИМА ТЕКСТА: КЛАССИКА И ЭМОЦИИ.
-#    Классика — ровно то, что вернул распознаватель (и переводчик, если язык
-#    окна не русский). Эмоции — тот же текст, но перед вставкой его один раз
-#    проходит языковая модель (OpenRouter/DeepSeek, резерв — бесплатная):
-#    расставляет ? ! … , регистр для нажима и 1–3 уместных
-#    эмодзи. Слова, порядок и смысл менять запрещено промптом, а ответ, который
-#    выбился из исходной длины, не принимается (см. dictate_emotion).
-#    Режим закрепляется за окном/приложением так же, как язык:
-#      whisper-dictate --set-mode MODE SCOPE ADDR CLASS
-#    (MODE: auto|classic|emotional, SCOPE: window|app). Значение по умолчанию
-#    для незакреплённых окон — EMOTION_MODE в dictate.conf (обычно classic:
-#    эмодзи в редакторе кода ни к чему). Переключатель — в попапе виджета,
-#    рядом с языком; вызов идёт из DictateIndicator.qml.
-#   whisper-dictate --effective-mode ADDR CLASS — какой режим получит окно
-#   whisper-dictate --emotion TEXT [LANG] — прогнать текст через «эмоции» и
-#                                   напечатать результат (диагностика)
-#   whisper-dictate --test [--full] — самопроверка установки (см. setup-core.fish)
 #   whisper-dictate --version
 #
 # Настройка: whisper-dictate-setup (GUI/TUI/CLI). Конфиг: /etc/whisper-dictate/
@@ -214,6 +185,18 @@ set -g CHUNK_SECONDS (wd_conf CHUNK_SECONDS 120)
 # кусок, тем меньше шансов попасть в это поведение. 20 с — ниже порога,
 # на котором обрезка начинает проявляться.
 set -g CLOUD_CHUNK_SECONDS (wd_conf CLOUD_CHUNK_SECONDS 15)
+# Профиль обработки ПОД WHISPER — не «под уши», как пресет EasyEffects: у STT
+# другие требования (ровный уровень, срезанный низ, подавленный фон, никакого
+# клиппинга), а эмоциональный «красивый голос» на распознавание не влияет.
+# EasyEffects отдельного профиля для одного приложения дать не может: у него
+# один входной тракт на всю систему, и переключение пресета в момент диктовки
+# меняло бы звук в Discord/игре. Поэтому whisper-профиль живёт здесь.
+set -g WHISPER_FILTER (wd_conf WHISPER_FILTER "highpass=f=100,afftdn=nf=-25,dynaudnorm=f=200:g=12:p=0.9:m=20:s=8,alimiter=limit=0.95,apad=pad_dur=0.6")
+# Резервный захват СЫРОГО микрофона параллельно с основным (auto = первый
+# настоящий ALSA-вход, не виртуальный easyeffects_source). Нужен потому, что
+# EasyEffects изредка замолкает цифровой тишиной, и без второй дорожки такая
+# диктовка теряется целиком (случай 17.11.2026).
+set -g RECORD_FALLBACK_TARGET (wd_conf RECORD_FALLBACK_TARGET auto)
 # 2. Упавший whisper повторяем: если карта пережила сброс, вторая попытка
 #    обычно проходит. Пауза между попытками — чтобы дать драйверу очнуться.
 set -g WHISPER_ATTEMPTS (wd_conf WHISPER_ATTEMPTS 2)
@@ -226,50 +209,10 @@ set -g CHUNKS_DIR $DICT_DIR/chunks     # куски нарезанной зап�
 set -g STATE_FILE (wd_conf STATE_FILE ~/.local/state/quickshell/states.json)
 set -g LOG_FILE (wd_conf LOG_FILE ~/.local/state/dictate/dictate.log)
 
-# ── закреплённый язык вывода ────────────────────────────────────────────────
-# Язык из раскладки (пункт 2 в шапке) можно перебить вручную из попапа
-# диктовки: `whisper-dictate --set-lang`. Закрепление живёт в двух местах:
-#   byAddr  — за конкретным окном (адрес Hyprland; живёт, пока живо окно);
-#   byClass — за приложением целиком (class окна; переживает перезапуски).
-# Окно важнее приложения. Значение "auto" у окна значит «у этого окна —
-# раскладка, даже если приложение закреплено». Лежит в ~/.local/state, а не в
-# ~/.cache: закрепление за приложением — настройка, а не кэш.
-set -g PINS_FILE ~/.local/state/dictate/lang-pins.json
-set -g PINS_LOCK $DICT_DIR/pins.lock
-# Под этим локом меняют job-файлы: воркер удаляет готовое задание, а
-# --set-lang переписывает язык ещё не обработанного. Без лока переписанный
+# ── лок для job-файлов ─────────────────────────────────────────────────────
+# Под этим локом меняют job-файлы: воркер удаляет готовое задание. Без лока
 # файл мог бы воскреснуть уже после удаления — и текст вставился бы дважды.
 set -g JOBS_LOCK $DICT_DIR/jobs.lock
-set -g DICTATE_LANGS ru en uk de
-set -g DICTATE_MODES classic emotional
-
-# ── режим текста: классика / эмоции ────────────────────────────────────────
-# Закрепление режима за окном/приложением живёт в отдельном файле, а не рядом
-# с языком: это независимые настройки, и общий файл пришлось бы переписывать
-# целиком из двух мест.
-#   byAddr  — за конкретным окном (живёт, пока живо окно);
-#   byClass — за приложением (переживает перезапуски).
-# "auto" у окна значит «у этого окна — режим по умолчанию, даже если
-# приложение закреплено». $EMOTION_MODE_DEFAULT — общий дефолт из конфига.
-set -g MODE_PINS_FILE ~/.local/state/dictate/mode-pins.json
-set -g EMOTION_MODE_DEFAULT (wd_conf EMOTION_MODE classic)
-if not contains -- $EMOTION_MODE_DEFAULT $DICTATE_MODES
-    set -g EMOTION_MODE_DEFAULT classic
-end
-
-# Чем расставляются эмоции. "auto" — OpenRouter (ключ берётся из Nata или из
-# авторизации OpenCode), если ключа нет — Gemini. "openrouter"/"gemini" —
-# принудительно конкретный бэкенд. Модель OpenRouter: по умолчанию DeepSeek
-# V4.1 Flash — на короткой фразе это доли копейки; для нулевого баланса можно
-# поставить бесплатную с суффиксом ":free" (EMOTION_MODEL=google/gemma-4-31b-it:free).
-set -g EMOTION_PROVIDER (wd_conf EMOTION_PROVIDER auto)
-if not contains -- $EMOTION_PROVIDER auto openrouter gemini
-    set -g EMOTION_PROVIDER auto
-end
-set -g EMOTION_MODEL (wd_conf EMOTION_MODEL deepseek/deepseek-v4.1-flash-1017)
-# Бесплатная модель на случай, если основная не ответила или кончился баланс:
-# у неё свой дневной лимит, но зато нулевая цена.
-set -g EMOTION_MODEL_FALLBACK (wd_conf EMOTION_MODEL_FALLBACK nvidia/nemotron-3.5-lightning:free)
 
 # ── распознавание ───────────────────────────────────────────────────────────
 # Подсказка распознавателю: термины, которые иначе превращаются в кашу
@@ -294,25 +237,10 @@ set -g DICTATE_PROMPT_DEFAULT (wd_conf PROMPT "Говорю про Hyprland, Qui
 # вдвое дешевле; whisper-1 тоже не обрезает, но грязнее на русском.
 set -g STT_DEFAULT openrouter:openai/gpt-4o-mini-transcribe
 
-# Дефолт; реальное значение берётся из кейринга (.apiKeys.geminiDictationModel),
-# чтобы менять модель через set-api-key.fish / настройки Quickshell без правки скрипта.
-# gemini-flash-latest — это АЛИАС, который Google сам двигает на актуальную
-# flash-модель. Именно поэтому он тут: конкретные версии периодически
-# перестают выдаваться новым проектам (так умер gemini-2.5-flash).
-set -g GEMINI_MODEL_DEFAULT (wd_conf GEMINI_MODEL_DEFAULT gemini-flash-latest)
-# Резервная модель — если основная 3 раза подряд отвечает "перегружена"
-# (503 UNAVAILABLE) или упирается в лимит запросов (429), пробуем эту.
-# У flash-lite отдельный от flash пул мощностей на стороне Google, поэтому
-# спайк нагрузки на flash не обязательно затрагивает lite.
-# gemini-flash-lite-latest — тоже Google-managed алиас (не конкретная версия),
-# по той же причине, что и GEMINI_MODEL_DEFAULT: gemini-2.5-flash-lite здесь
-# стоял раньше и умер для проекта ровно так же, как раньше умер gemini-2.5-flash.
-set -g GEMINI_MODEL_FALLBACK gemini-flash-lite-latest
-
 # Whisper на тишине и шуме дописывает фразы из субтитров YouTube, на которых
 # обучался: "Продолжение следует...", "Субтитры сделал DimaTorzok" и т.п. Это
-# не сказанный текст, и он не должен ни вставляться, ни уезжать в перевод —
-# иначе Gemini честно переведёт "Продолжение следует" в "To be continued...".
+# не сказанный текст, и он не должен ни вставляться, ни уезжать в «эмоции» —
+# иначе модель честно расставит эмодзи вокруг "Продолжение следует".
 # В списке — только заведомо чужие фразы; хвостовая пунктуация срезается
 # отдельно, поэтому здесь её нет.
 set -g HALLUCINATION_PHRASES \
@@ -378,9 +306,42 @@ function dictate_kill_lock
     if test -f $LOCKDIR/pw.pid
         dictate_kill_pid (cat $LOCKDIR/pw.pid) INT
     end
+    if test -f $LOCKDIR/pw_raw.pid
+        dictate_kill_pid (cat $LOCKDIR/pw_raw.pid) INT
+    end
     # Снятие каталога-локи заодно гасит watcher раскладки: он проверяет
     # наличие каталога на каждой итерации и выходит сам.
     rm -rf $LOCKDIR
+end
+
+# Пик записи в дБ (max_volume из ffmpeg). Нужен, чтобы отличить ЦИФРОВУЮ
+# тишину (все нули = -91 дБ) от «просто тихо»: живой микрофон в тихой комнате
+# даёт -60…-45 дБ. На этой машине так «залипает» виртуальный вход EasyEffects
+# (DeepFilterNet не успевает по CPU) — whisper получает мёртвый файл и отвечает
+# «Ничего не распознано», будто виноват он.
+function dictate_peak_db --argument-names file
+    test -s "$file"; or return 1
+    ffmpeg -hide_banner -nostdin -i "$file" -af volumedetect -f null - 2>&1 \
+        | string match -rg 'max_volume:\s*(-?[0-9.]+) dB' | tail -1
+end
+
+# Настоящий вход микрофона для резервной дорожки. auto — первый ALSA-источник
+# из pactl (виртуальные easyeffects_source/monitor сюда не попадают).
+function dictate_raw_source
+    set -l v $RECORD_FALLBACK_TARGET
+    if test -n "$v"; and test "$v" != auto
+        printf '%s\n' $v
+        return 0
+    end
+    test "$v" = auto; or return 1
+    pactl list short sources 2>/dev/null | awk '/\talsa_input\./ {print $2; exit}'
+end
+
+# Имя резервной дорожки. Расширение обязано быть .wav: pw-record выбирает
+# контейнер по нему, и на «.wav.raw» он писал голый PCM без заголовка —
+# ffmpeg такой файл не читает (проверено 17.11.2026).
+function dictate_raw_wav --argument-names wav
+    printf '%s-raw.wav\n' (string replace -r '\.wav$' '' -- $wav)
 end
 
 function dictate_next_seq
@@ -478,10 +439,6 @@ function dictate_sync_state
     set -l target ""
     set -l target_addr ""
     set -l target_class ""
-    set -l lang ""
-    set -l lang_pinned ""
-    set -l mode ""
-    set -l mode_pinned ""
 
     if test -f $LOCKDIR/pw.pid; and kill -0 (cat $LOCKDIR/pw.pid 2>/dev/null) 2>/dev/null
         set active true
@@ -489,19 +446,12 @@ function dictate_sync_state
         set target (cat $LOCKDIR/target_title 2>/dev/null)
         set target_addr (cat $LOCKDIR/target_addr 2>/dev/null)
         set target_class (cat $LOCKDIR/target_class 2>/dev/null)
-        set lang (cat $LOCKDIR/lang 2>/dev/null)
-        set lang_pinned (cat $LOCKDIR/lang_pinned 2>/dev/null)
-        set mode (cat $LOCKDIR/mode 2>/dev/null)
-        set mode_pinned (cat $LOCKDIR/mode_pinned 2>/dev/null)
     end
-    # Откуда взялся язык у каждой строки очереди: "window" / "app" / "" —
-    # попап по этому показывает булавку и выбранную область закрепления.
-    set -l pins_json (dictate_pins_read)
     if test -z "$started"; or string match -qr '[^0-9]' -- "$started"
         set started 0
     end
 
-    # Задания, ждущие whisper/перевод ($QUEUE_DIR) — первое из них уже
+    # Задания, ждущие whisper ($QUEUE_DIR) — первое из них уже
     # в работе (status "processing"), остальные — "queued". Отдельно —
     # готовые тексты, ждущие естественного возврата в своё окно ($PENDING_DIR,
     # status "ready", см. пункт 4 в шапке файла). Оба списка идут в один
@@ -511,12 +461,8 @@ function dictate_sync_state
     set -l pending (count $jobs)
     set -l queue_json "[]"
     if test $pending -gt 0
-        set -l q (cat $jobs 2>/dev/null | jq -s -c --argjson pins "$pins_json" \
-            '[.[] | {target: (.target_title // ""), lang: (.lang // ""), cls: (.target_class // ""), addr: (.target_addr // ""), status: "queued",
-                     pinned: (if (.target_addr // "") != "" and ($pins.byAddr[.target_addr] // "") == "auto" then ""
-                              elif (.target_addr // "") != "" and ($pins.byAddr[.target_addr] // "") != "" then "window"
-                              elif (.target_class // "") != "" and ($pins.byClass[.target_class] // "") != "" then "app"
-                              else "" end)}]
+        set -l q (cat $jobs 2>/dev/null | jq -s -c \
+            '[.[] | {target: (.target_title // ""), cls: (.target_class // ""), addr: (.target_addr // ""), status: "queued"}]
              | if length > 0 then .[0].status = "processing" else . end' 2>/dev/null)
         test -n "$q"; and set queue_json $q
     end
@@ -525,7 +471,7 @@ function dictate_sync_state
     set -l ready (count $ready_files)
     set -l ready_json "[]"
     if test $ready -gt 0
-        set -l rj (cat $ready_files 2>/dev/null | jq -s -c             '[.[] | {target: (.title // ""), lang: (.lang // ""), cls: (.cls // ""), addr: (.addr // ""), status: "ready"}]' 2>/dev/null)
+        set -l rj (cat $ready_files 2>/dev/null | jq -s -c             '[.[] | {target: (.title // ""), cls: (.cls // ""), addr: (.addr // ""), status: "ready"}]' 2>/dev/null)
         test -n "$rj"; and set ready_json $rj
     end
 
@@ -541,11 +487,7 @@ function dictate_sync_state
         --arg target "$target" \
         --arg targetAddr "$target_addr" \
         --arg targetClass "$target_class" \
-        --arg lang "$lang" \
-        --arg langPinned "$lang_pinned" \
-        --arg mode "$mode" \
-        --arg modePinned "$mode_pinned" \
-        '{active: $active, startedAt: $startedAt, processing: ($pending > 0), pending: $pending, ready: $ready, target: $target, targetAddr: $targetAddr, targetClass: $targetClass, lang: $lang, langPinned: $langPinned, mode: $mode, modePinned: $modePinned, queue: $queue}' 2>/dev/null)
+        '{active: $active, startedAt: $startedAt, processing: ($pending > 0), pending: $pending, ready: $ready, target: $target, targetAddr: $targetAddr, targetClass: $targetClass, queue: $queue}' 2>/dev/null)
 
     test -n "$dict_json"; and dictate_state_set "$dict_json"
 end
@@ -560,825 +502,11 @@ function dictate_reassert_state
 end
 
 
-# ───────────────────────── окно-получатель и раскладка ─────────────────────
-
-function dictate_lang_code --argument-names keymap
-    # Английская раскладка на окне-получателе = «хочу английский текст»
-    # (русская речь уедет в Gemini на перевод). Всё остальное — как есть.
-    if string match -q -i 'english*' -- "$keymap"
-        echo en
-    else
-        echo ru
-    end
-end
-
-function dictate_pins_read
-    # Всегда валидный JSON с обоими разделами — даже если файла ещё нет.
-    set -l j (jq -c '{byAddr: (.byAddr // {}), byClass: (.byClass // {})}' $PINS_FILE 2>/dev/null)
-    test -n "$j"; or set j '{"byAddr":{},"byClass":{}}'
-    printf '%s' "$j"
-end
-
-function dictate_pin_lookup --argument-names addr class
-    # Печатает "<язык>\t<window|app>", если язык закреплён, и ничего, если
-    # язык должен идти от раскладки. Окно важнее приложения; "auto" у окна —
-    # явное «по раскладке», оно перебивает закрепление приложения.
-    dictate_pins_read | jq -r --arg a "$addr" --arg c "$class" '
-        if $a != "" and (.byAddr[$a] // "") != "" then
-            (if .byAddr[$a] == "auto" then empty else "\(.byAddr[$a])\twindow" end)
-        elif $c != "" and (.byClass[$c] // "") != "" then "\(.byClass[$c])\tapp"
-        else empty end' 2>/dev/null
-end
-
-function dictate_effective_lang --argument-names addr class keymap
-    # Итоговый язык задания/записи: закрепление, иначе раскладка.
-    set -l pin (dictate_pin_lookup "$addr" "$class")
-    if test -n "$pin"
-        set -l p (string split \t -- "$pin")
-        echo $p[1]
-    else
-        dictate_lang_code "$keymap"
-    end
-end
-
-function dictate_set_lang --argument-names lang scope addr class
-    # Точка входа попапа: закрепить (или снять) язык и сразу применить его к
-    # текущей записи и к ещё не распознанным заданиям того же окна/приложения.
-    if not contains -- "$lang" auto $DICTATE_LANGS
-        echo "unknown language: $lang (auto $DICTATE_LANGS)" >&2
-        return 2
-    end
-    if not contains -- "$scope" window app
-        echo "unknown scope: $scope (window|app)" >&2
-        return 2
-    end
-    if test "$scope" = window; and test -z "$addr"
-        echo "scope=window needs a window address" >&2
-        return 2
-    end
-    if test "$scope" = app; and test -z "$class"
-        echo "scope=app needs a window class" >&2
-        return 2
-    end
-
-    mkdir -p (dirname $PINS_FILE) 2>/dev/null
-    # Адреса закрытых окон вычищаются здесь же: Hyprland может когда-нибудь
-    # переиспользовать адрес, и чужое старое закрепление прилипло бы к
-    # новому окну.
-    set -l live (wd_wm_live_addresses)
-    test -n "$live"; or set live null
-    env PF="$PINS_FILE" L="$lang" S="$scope" A="$addr" C="$class" LIVE="$live" flock $PINS_LOCK sh -c '
-        [ -s "$PF" ] || printf "{}\n" > "$PF"
-        jq --arg l "$L" --arg s "$S" --arg a "$A" --arg c "$C" --argjson live "$LIVE" "
-            .byAddr = (.byAddr // {}) | .byClass = (.byClass // {})
-            | if \$live != null then .byAddr |= with_entries(select(.key as \$k | \$live | index(\$k))) else . end
-            | if \$s == \"window\" then
-                  (if \$l != \"auto\" then .byAddr[\$a] = \$l
-                   # «Авто» для окна: если приложение закреплено, окну нужен
-                   # явный auto, иначе закрепление приложения его перебьёт.
-                   elif (\$c != \"\" and (.byClass[\$c] // \"\") != \"\") then .byAddr[\$a] = \"auto\"
-                   else del(.byAddr[\$a]) end)
-              else
-                  (if \$l != \"auto\" then .byClass[\$c] = \$l else del(.byClass[\$c]) end)
-              end" "$PF" > "$PF.tmp" && [ -s "$PF.tmp" ] && mv "$PF.tmp" "$PF"
-    '
-    dictate_log "SET-LANG $lang scope=$scope addr=$addr class=$class"
-
-    # Текущая запись — если она в затронутое окно/приложение.
-    if test -d $LOCKDIR
-        set -l t_addr (cat $LOCKDIR/target_addr 2>/dev/null)
-        set -l t_class (cat $LOCKDIR/target_class 2>/dev/null)
-        if begin; test -n "$addr"; and test "$t_addr" = "$addr"; end
-            or begin; test "$scope" = app; and test -n "$class"; and test "$t_class" = "$class"; end
-            set -l pin (dictate_pin_lookup "$t_addr" "$t_class")
-            if test -n "$pin"
-                set -l p (string split \t -- "$pin")
-                echo $p[1] > $LOCKDIR/lang
-                echo $p[2] > $LOCKDIR/lang_pinned
-            else
-                rm -f $LOCKDIR/lang_pinned
-                dictate_lang_code (cat $LOCKDIR/keymap 2>/dev/null) > $LOCKDIR/lang
-            end
-        end
-    end
-
-    # Задания в очереди (в том числе то, что распознаётся прямо сейчас:
-    # dictate_process_job перечитывает язык после распознавания). Готовые
-    # тексты в $PENDING_DIR уже переведены — их язык не меняется.
-    for job in (dictate_list_jobs)
-        env J="$job" A="$addr" C="$class" S="$scope" PF="$PINS_FILE" SELF="$SELF" flock $JOBS_LOCK sh -c '
-            [ -f "$J" ] || exit 0
-            ja=$(jq -r ".target_addr // empty" "$J")
-            jc=$(jq -r ".target_class // empty" "$J")
-            if [ -n "$A" ] && [ "$ja" = "$A" ]; then :
-            elif [ "$S" = app ] && [ -n "$C" ] && [ "$jc" = "$C" ]; then :
-            else exit 0; fi
-            km=$(jq -r ".keymap // empty" "$J")
-            nl=$(fish "$SELF" --effective-lang "$ja" "$jc" "$km")
-            [ -n "$nl" ] || exit 0
-            jq -c --arg l "$nl" ".lang = \$l" "$J" > "$J.tmp" && [ -s "$J.tmp" ] && mv "$J.tmp" "$J"
-        '
-    end
-
-    dictate_sync_state
-    dictate_reassert_state
-end
-
-function dictate_mode_pins_read
-    # Всегда валидный JSON с обоими разделами — даже если файла ещё нет.
-    set -l j (jq -c '{byAddr: (.byAddr // {}), byClass: (.byClass // {})}' $MODE_PINS_FILE 2>/dev/null)
-    test -n "$j"; or set j '{"byAddr":{},"byClass":{}}'
-    printf '%s' "$j"
-end
-
-function dictate_mode_lookup --argument-names addr class
-    # Печатает "<режим>\t<window|app>", если режим закреплён, и ничего, если
-    # он должен идти от общего дефолта. Окно важнее приложения; "auto" (старое
-    # значение, оставшееся в файле) считается отсутствующим закреплением.
-    dictate_mode_pins_read | jq -r --arg a "$addr" --arg c "$class" '
-        if $a != "" and (.byAddr[$a] // "") != "" and .byAddr[$a] != "auto" then "\(.byAddr[$a])\twindow"
-        elif $c != "" and (.byClass[$c] // "") != "" and .byClass[$c] != "auto" then "\(.byClass[$c])\tapp"
-        else empty end' 2>/dev/null
-end
-
-function dictate_effective_mode --argument-names addr class
-    # Итоговый режим задания/записи: закрепление, иначе общий дефолт.
-    set -l pin (dictate_mode_lookup "$addr" "$class")
-    if test -n "$pin"
-        set -l p (string split \t -- "$pin")
-        echo $p[1]
-    else
-        echo $EMOTION_MODE_DEFAULT
-    end
-end
-
-function dictate_set_mode --argument-names mode scope addr class
-    # Точка входа попапа: закрепить (или снять) режим текста и сразу применить
-    # его к текущей записи и к ещё не обработанным заданиям того же
-    # окна/приложения. Текущий и уже готовый текст не переделываются.
-    if not contains -- "$mode" auto $DICTATE_MODES
-        echo "unknown text mode: $mode (auto classic emotional)" >&2
-        return 2
-    end
-    if not contains -- "$scope" window app
-        echo "unknown scope: $scope (window|app)" >&2
-        return 2
-    end
-    if test "$scope" = window; and test -z "$addr"
-        echo "scope=window needs a window address" >&2
-        return 2
-    end
-    if test "$scope" = app; and test -z "$class"
-        echo "scope=app needs a window class" >&2
-        return 2
-    end
-
-    mkdir -p (dirname $MODE_PINS_FILE) 2>/dev/null
-    # Тот же лок, что у языковых закреплений: файлов два, а критическая секция
-    # одна — так проще не завести вторую блокировку, которую легко забыть.
-    set -l live (wd_wm_live_addresses)
-    test -n "$live"; or set live null
-    env PF="$MODE_PINS_FILE" L="$mode" S="$scope" A="$addr" C="$class" LIVE="$live" flock $PINS_LOCK sh -c '
-        [ -s "$PF" ] || printf "{}\n" > "$PF"
-        jq --arg l "$L" --arg s "$S" --arg a "$A" --arg c "$C" --argjson live "$LIVE" "
-            .byAddr = (.byAddr // {}) | .byClass = (.byClass // {})
-            | if \$live != null then .byAddr |= with_entries(select(.key as \$k | \$live | index(\$k))) else . end
-            | if \$s == \"window\" then
-                  (if \$l != \"auto\" then .byAddr[\$a] = \$l else del(.byAddr[\$a]) end)
-              else
-                  (if \$l != \"auto\" then .byClass[\$c] = \$l else del(.byClass[\$c]) end)
-              end" "$PF" > "$PF.tmp" && [ -s "$PF.tmp" ] && mv "$PF.tmp" "$PF"
-    '
-    dictate_log "SET-MODE $mode scope=$scope addr=$addr class=$class"
-
-    # Текущая запись — если она в затронутое окно/приложение.
-    if test -d $LOCKDIR
-        set -l t_addr (cat $LOCKDIR/target_addr 2>/dev/null)
-        set -l t_class (cat $LOCKDIR/target_class 2>/dev/null)
-        if begin; test -n "$addr"; and test "$t_addr" = "$addr"; end
-            or begin; test "$scope" = app; and test -n "$class"; and test "$t_class" = "$class"; end
-            set -l pin (dictate_mode_lookup "$t_addr" "$t_class")
-            if test -n "$pin"
-                set -l p (string split \t -- "$pin")
-                echo $p[1] > $LOCKDIR/mode
-                echo $p[2] > $LOCKDIR/mode_pinned
-            else
-                rm -f $LOCKDIR/mode_pinned
-                echo $EMOTION_MODE_DEFAULT > $LOCKDIR/mode
-            end
-        end
-    end
-
-    # Задания в очереди (в том числе то, что распознаётся прямо сейчас:
-    # dictate_process_job перечитывает режим после распознавания). Готовые
-    # тексты в $PENDING_DIR уже прошли обработку — их режим не меняется.
-    for job in (dictate_list_jobs)
-        env J="$job" A="$addr" C="$class" S="$scope" SELF="$SELF" flock $JOBS_LOCK sh -c '
-            [ -f "$J" ] || exit 0
-            ja=$(jq -r ".target_addr // empty" "$J")
-            jc=$(jq -r ".target_class // empty" "$J")
-            if [ -n "$A" ] && [ "$ja" = "$A" ]; then :
-            elif [ "$S" = app ] && [ -n "$C" ] && [ "$jc" = "$C" ]; then :
-            else exit 0; fi
-            nm=$(fish "$SELF" --effective-mode "$ja" "$jc")
-            [ -n "$nm" ] || exit 0
-            jq -c --arg m "$nm" ".mode = \$m" "$J" > "$J.tmp" && [ -s "$J.tmp" ] && mv "$J.tmp" "$J"
-        '
-    end
-
-    dictate_sync_state
-    dictate_reassert_state
-end
-
-function dictate_record_layout --argument-names lockdir keymap
-    test -n "$keymap"; or return
-    test -d $lockdir; or return
-    set -l prev (cat $lockdir/keymap 2>/dev/null)
-    test "$prev" = "$keymap"; and return
-    echo $keymap > $lockdir/keymap
-    # Закреплённый язык раскладкой не перебивается: раскладку запоминаем
-    # (пригодится, если закрепление снимут), язык — нет.
-    if test -f $lockdir/lang_pinned
-        dictate_log "layout of target window -> $keymap (language pinned, ignored)"
-        return
-    end
-    dictate_lang_code "$keymap" > $lockdir/lang
-    dictate_log "layout of target window -> $keymap ("(cat $lockdir/lang 2>/dev/null)")"
-    dictate_sync_state
-end
-
-function dictate_layout_watcher --argument-names lockdir target_addr
-    # Опрос, а не подписка на события Hyprland: один hyprctl --batch + один jq
-    # раз в 0.3 с (замерено ~3 мс на итерацию), зато watcher сам умирает в
-    # течение 0.3 с после снятия $lockdir — не надо ловить его pid, и после
-    # него не остаётся осиротевших процессов-подписчиков.
-    while test -d $lockdir
-        set -l snap (wd_wm_snapshot)
-        if test -n "$snap"
-            set -l parts (string split \t -- "$snap")
-            # Раскладку засчитываем, только если прямо сейчас сфокусировано
-            # окно-получатель (см. пункт 2 в шапке файла).
-            if test -z "$target_addr"; or test "$parts[1]" = "$target_addr"
-                dictate_record_layout $lockdir "$parts[2]"
-            end
-        end
-        sleep 0.3
-    end
-end
+# ──────────────────────────── окно-получатель ──────────────────────────────
 
 function dictate_window_exists --argument-names addr
     test -n "$addr"; or return 1
     wd_wm_window_exists "$addr"
-end
-
-
-# ─────────────────────────────── перевод ───────────────────────────────────
-
-# Скрипт живёт в дереве Quickshell (им же пользуется переводчик в сайдбаре);
-# без Quickshell его ставит install.sh в ~/.local/share/dictate/scripts.
-# Необязательный: без него локальный перевод недоступен, и диктовка уходит
-# к DeepL/Gemini. Путь можно задать ключом TRANSLATE_SCRIPT в dictate.conf.
-set -g LOCAL_TRANSLATE_SCRIPT (wd_conf TRANSLATE_SCRIPT ~/.config/quickshell/ii/scripts/ai/local-translate.sh)
-
-function dictate_lang_name --argument-names lang
-    # Английское название языка — для промпта Gemini.
-    switch $lang
-        case en; echo English
-        case uk; echo Ukrainian
-        case de; echo German
-        case ru; echo Russian
-        case '*'; echo English
-    end
-end
-
-function dictate_translate_local --argument-names ru_text
-    # Бэкенд выбирается префиксом в .apiKeys.localTranslateModel (кейринг):
-    # "ollama:<имя>" — модель на GPU через Ollama (load -> answer -> unload,
-    # между вызовами в видеопамяти ничего не остаётся), "marian:<каталог>" —
-    # seq2seq-модель (каталог Marian/OPUS-MT) на CPU, через scripts/ai/marian-translate.py,
-    # то есть вообще без GPU. Тот же скрипт, что использует sidebar-переводчик
-    # с provider=local в ai-translate.sh, но модель у них теперь РАЗНАЯ:
-    # LOCAL_TRANSLATE_SLOT=dictation заставляет скрипт читать
-    # .apiKeys.dictationLocalModel вместо общего .apiKeys.localTranslateModel.
-    # Диктовке нужна быстрая CPU-модель на коротких фразах, боковой панели —
-    # более качественная GPU-модель на длинных вставках, одной настройкой это
-    # не покрывалось. Если своя настройка пуста, скрипт сам возьмёт общую.
-    test -x "$LOCAL_TRANSLATE_SCRIPT"; or return 1
-    # Каталог OPUS-MT из настроек Nata (кнопки «Скачать» в GUI кладут модели туда).
-    set -l mt_dir (string replace -r '^~' $HOME -- (wd_conf MT_MODEL_DIR ~/.local/share/whisper-dictate/mt-models))
-    env LOCAL_TRANSLATE_SLOT=dictation MT_MODELS_DIR=$mt_dir $LOCAL_TRANSLATE_SCRIPT Russian English "$ru_text" 2>/dev/null
-end
-
-function dictate_translate_deepl --argument-names ru_text lang
-    # DeepL — специализированный переводчик, а не языковая модель, поэтому у
-    # него нет ни отказов «не буду это переводить», ни лишних пояснений в
-    # ответе, ни выдуманного текста. Для диктовки это ровно то, что нужно.
-    # Бесплатный тариф — 500 000 СИМВОЛОВ в месяц (не запросов), примерно
-    # 500 диктовок средней длины.
-    set -l key (dictate_secrets | jq -r '.apiKeys.deepl // empty' 2>/dev/null)
-    if test -z "$key"
-        echo "ключ DeepL не задан (Настройки → API keys → DeepL)" > /tmp/dictate_last_error
-        return 1
-    end
-
-    # У бесплатных ключей суффикс ":fx", и живут они на ОТДЕЛЬНОМ хосте.
-    # Определяем хост по самому ключу, чтобы человеку не приходилось ещё и
-    # тариф выбирать в настройках руками.
-    set -l host https://api.deepl.com
-    if string match -q '*:fx' -- "$key"
-        set host https://api-free.deepl.com
-    end
-
-    # Коды DeepL: у английского обязателен вариант (EN-US), у остальных — нет.
-    set -l target EN-US
-    switch "$lang"
-        case uk; set target UK
-        case de; set target DE
-    end
-    set -l payload (jq -n --arg t "$ru_text" --arg tl "$target" \
-        '{text: [$t], source_lang: "RU", target_lang: $tl}' 2>/dev/null)
-    if test -z "$payload"
-        echo "не удалось собрать запрос к DeepL" > /tmp/dictate_last_error
-        return 1
-    end
-
-    # Три попытки: у DeepL бывает 429 (слишком часто) и 5xx, и оба лечатся
-    # обычным повтором с паузой. Ошибки ключа и квоты повтором не лечатся,
-    # поэтому на них выходим сразу — иначе диктовка молча ждёт впустую.
-    set -l attempt 1
-    set -l last_err ""
-    while test $attempt -le 3
-        set -l response (curl -s --max-time 12 "$host/v2/translate" \
-            -H "Authorization: DeepL-Auth-Key $key" \
-            -H "Content-Type: application/json" \
-            -X POST -d "$payload" 2>/dev/null)
-
-        set -l translated (echo "$response" | jq -r '.translations[0].text // empty' 2>/dev/null)
-        if test -n "$translated"
-            echo "$translated"
-            return 0
-        end
-
-        set last_err (echo "$response" | jq -r '.message // empty' 2>/dev/null)
-        if test -z "$last_err"
-            set last_err "нет ответа от DeepL (сеть/таймаут)"
-        end
-        dictate_log "deepl attempt $attempt/3 failed: $last_err"
-
-        # 456 — исчерпана квота месяца, 403 — неверный ключ. Повторять
-        # бессмысленно, и лучше быстро отдать русский текст, чем ждать.
-        if string match -qi '*quota*' -- "$last_err"; or string match -qi '*authorization*' -- "$last_err"
-            break
-        end
-
-        set attempt (math "$attempt + 1")
-        sleep 0.8
-    end
-
-    echo "DeepL: $last_err" > /tmp/dictate_last_error
-    return 1
-end
-
-function dictate_translate --argument-names ru_text lang
-    # Переключатель провайдера перевода читается из кейринга
-    # (.apiKeys.dictationProvider): "local" -> локальный офлайн-перевод
-    # (Ollama на GPU или Marian на CPU, см. dictate_translate_local),
-    # "deepl" -> DeepL API, что угодно ещё (включая пусто) -> Gemini.
-    # Язык — en/uk/de (см. $DICTATE_LANGS). Локальная модель умеет только
-    # ru->en, поэтому на остальных языках "local" уступает DeepL (если есть
-    # ключ) или Gemini.
-    test -n "$lang"; or set lang en
-    set -l provider (dictate_secrets | jq -r '.apiKeys.dictationProvider // empty' 2>/dev/null)
-    if test "$provider" = local
-        if test "$lang" = en
-            dictate_translate_local "$ru_text"
-            return $status
-        end
-        set -l has_deepl (dictate_secrets | jq -r '.apiKeys.deepl // empty' 2>/dev/null)
-        if test -n "$has_deepl"
-            set provider deepl
-        end
-    end
-    if test "$provider" = deepl
-        dictate_translate_deepl "$ru_text" "$lang"
-        return $status
-    end
-    # Read the keyring once. .apiKeys.geminiDictation is an OPTIONAL override:
-    # filling it in gives dictation its own Gemini project, isolated from the
-    # sidebar's and from shell-UI translation (Google's free-tier quota counts
-    # per project). Leaving it empty — the normal case — falls back to the one
-    # main Google key, so the key does not have to be pasted once per feature.
-    set -l secret (dictate_secrets | string collect)
-
-    set -l api_key (echo "$secret" | jq -r '.apiKeys.geminiDictation // .apiKeys.gemini // empty' 2>/dev/null)
-    if test -z "$api_key"
-        return 1
-    end
-
-    # Model name lives in the keyring too, so a Google-side deprecation is a
-    # settings change, not a script edit.
-    set -l model (echo "$secret" | jq -r '.apiKeys.geminiDictationModel // empty' 2>/dev/null)
-    if test -z "$model"
-        set model $GEMINI_MODEL_DEFAULT
-    end
-
-    # "__auto__" (Settings → API keys → Model → Auto): don't pin a name at
-    # all, ask Google what this key can actually run right now and take the
-    # first of our preferred models that's still on the list. Costs one extra
-    # request, and only on the auto path — a pinned model never pays for it.
-    # Any failure here (offline, geo-block, rate limit) just falls through to
-    # the normal default; auto must never be worse than not using auto.
-    set -l auto_mode false
-    set -l auto_cache $DICT_DIR/auto_model
-    if test "$model" = __auto__
-        set auto_mode true
-        # Кэш выбранной моделью, чтобы не ходить в сеть на каждой фразе:
-        # список моделей меняется раз в недели, а диктовка — раз в минуту.
-        # Плюс гео-блок Google тут срабатывает полосами, и без кэша каждая
-        # вторая диктовка молча откатывалась бы на дефолт.
-        set -l cache_file $DICT_DIR/auto_model
-        set -l cached ""
-        if test -f $cache_file
-            set -l cached_at (head -1 $cache_file 2>/dev/null)
-            set -l cached_model (tail -1 $cache_file 2>/dev/null)
-            if string match -qr '^[0-9]+$' -- "$cached_at"
-                and test (math (date +%s) - $cached_at) -lt 21600
-                and test -n "$cached_model"
-                set cached $cached_model
-            end
-        end
-
-        if test -n "$cached"
-            set model $cached
-            dictate_log "auto model: using cached $model"
-        else
-
-        set -l listed (curl -s --max-time 8 \
-            "https://generativelanguage.googleapis.com/v1beta/models" \
-            -H "x-goog-api-key: $api_key" \
-            | jq -r '.models[]? | select(.supportedGenerationMethods[]? == "generateContent") | .name | sub("^models/"; "")' 2>/dev/null)
-
-        set model ""
-        if test -n "$listed"
-            for candidate in $GEMINI_MODEL_DEFAULT $GEMINI_MODEL_FALLBACK
-                if contains -- $candidate $listed
-                    set model $candidate
-                    break
-                end
-            end
-            # None of ours available — take whatever the key does offer.
-            if test -z "$model"
-                set model $listed[1]
-            end
-        end
-        if test -z "$model"
-            # Ничего не выяснили — прежний дефолт. Кэш НЕ пишем: неудачную
-            # догадку незачем закреплять на шесть часов.
-            set model $GEMINI_MODEL_DEFAULT
-            dictate_log "auto model: lookup failed, falling back to $model"
-        else
-            printf '%s\n%s\n' (date +%s) "$model" > $cache_file
-            dictate_log "auto model: using $model"
-        end
-        end
-    end
-
-    set -l instruction "Translate the following Russian text to natural, fluent, idiomatic "(dictate_lang_name $lang)". Return ONLY the translated text — no quotes, no explanations, no notes."
-    set -l payload (jq -n --arg instr "$instruction" --arg text "$ru_text" \
-        '{contents: [{parts: [{text: ($instr + "\n\n" + $text)}]}], generationConfig: {temperature: 0.3}}')
-
-    # Gemini иногда отвечает 503 "high demand" / 429 rate-limit — это
-    # временная перегрузка на стороне Google, а не наша ошибка. Ретраим
-    # с бэкоффом на той же модели, а если и это не помогло — один раз
-    # пробуем резервную модель с отдельным пулом мощностей.
-    set -l models_to_try $model $GEMINI_MODEL_FALLBACK
-    set -l first_choice $model
-    set -l response ""
-    set -l translated ""
-    set -l last_err ""
-
-    for try_model in $models_to_try
-        set -l attempt 1
-        # Гео-блок и исчерпанная квота лечатся по-разному, поэтому и бюджет
-        # попыток у них раздельный. Блок — это маршрут: каждая новая попытка
-        # уходит через другой exit-узел, так что имеет смысл долбить часто и
-        # много. Квота — это счётчик на сутки: ждать секунды бессмысленно,
-        # быстрее сразу перейти на другую модель. Раньше был один общий счётчик
-        # на 3 попытки, и полоса блока съедала его целиком — перевод сдавался,
-        # и в окно уезжал русский текст вместо английского.
-        set -l geo_retries 0
-        while test $attempt -le 3
-            set response (curl -s --max-time 10 \
-                "https://generativelanguage.googleapis.com/v1beta/models/$try_model:generateContent" \
-                -H "x-goog-api-key: $api_key" \
-                -H "Content-Type: application/json" \
-                -X POST \
-                -d "$payload" 2>/dev/null)
-
-            set translated (echo "$response" | jq -r '.candidates[0].content.parts[0].text // empty' 2>/dev/null)
-            if test -n "$translated"
-                if test "$auto_mode" = true; and test "$try_model" != "$first_choice"
-                    printf '%s\n%s\n' (date +%s) "$try_model" > $auto_cache
-                    dictate_log "auto model: $first_choice failed, switched to $try_model and remembered it"
-                end
-                echo "$translated"
-                return 0
-            end
-
-            set -l err_status (echo "$response" | jq -r '.error.status // empty' 2>/dev/null)
-            set -l err_code (echo "$response" | jq -r '.error.code // empty' 2>/dev/null)
-            set last_err (echo "$response" | jq -r '.error.message // empty' 2>/dev/null)
-            if test -z "$last_err"
-                set last_err "нет ответа от API (сеть/таймаут)"
-            end
-
-            # Пустой ответ — это не "плохая модель", а оборванное соединение:
-            # гео-блок Google в этой сети рубит часть запросов молча, без JSON.
-            # Раньше пустой ответ уезжал в ветку "постоянная ошибка" ниже и
-            # модель бросалась после ПЕРВОЙ же неудачи, поэтому перевод сдавался
-            # почти мгновенно и текст вставлялся по-русски.
-            # FAILED_PRECONDITION здесь — это гео-блок ("User location is not
-            # supported"), и он ТОЖЕ временный: в этой сети exit-нода меняется
-            # от запроса к запросу. Без него перевод сдавался с первого отказа
-            # и молча вставлял русский текст — ровно та жалоба, из-за которой
-            # это и нашлось.
-            # Гео-блок / оборванное соединение: короткая пауза, отдельный
-            # счётчик, попытки не тратятся из основного бюджета.
-            if test -z "$response"; or test "$err_status" = FAILED_PRECONDITION
-                if test $geo_retries -lt 8
-                    set geo_retries (math "$geo_retries + 1")
-                    sleep 0.6
-                    continue
-                end
-                break
-            end
-
-            # Перегрузка/квота: растущая пауза, но всего пара попыток — дальше
-            # выгоднее сменить модель, у неё свой суточный лимит.
-            if test "$err_status" = UNAVAILABLE; or test "$err_code" = 503; or test "$err_status" = RESOURCE_EXHAUSTED; or test "$err_code" = 429
-                sleep (math "1.2 * $attempt")
-                set attempt (math "$attempt + 1")
-                continue
-            end
-
-            # Ошибка не временная (плохой ключ, 404 модель и т.п.) — ретраить
-            # на этой модели бессмысленно, сразу пробуем следующую.
-            break
-        end
-    end
-
-    # Все модели и все попытки исчерпаны.
-    echo "$last_err" > /tmp/dictate_last_error
-    return 1
-end
-
-
-# ──────────────────────── режим «эмоции» (текст) ───────────────────────────
-
-function dictate_emotion_prompt --argument-names lang
-    # Инструкция для модели. Главное — запретить переписывать: задача модели
-    # только добавить интонацию, а не «улучшить» текст. Иначе надиктованное
-    # «я устал» вернётся как «Я сегодня совсем вымотался» — это будет уже не
-    # диктовка, а сочинение, и вставлять такое в чужой чат нельзя.
-    switch $lang
-        case en
-            echo 'You are editing a message a person dictated by voice. Keep every word, the word order and the meaning exactly as they are. You may only add punctuation (? ! …), change capitalisation for emphasis, and insert 1-3 fitting emoji next to the phrase they belong to. Do not add, drop, translate or rephrase anything. Return only the edited text — no quotes, no explanations.'
-        case uk
-            echo 'Ти редагуєш повідомлення, яке людина надиктувала голосом. Збережи кожне слово, порядок слів і зміст точно як є. Можна лише додати розділові знаки (? ! …), змінити регістр для наголосу та вставити 1-3 доречні емодзі поруч із фразою, до якої вони пасують. Нічого не додавай, не скорочуй і не переписуй. Поверни лише відредагований текст — без лапок і пояснень.'
-        case de
-            echo 'Du redigierst eine per Sprache diktierte Nachricht. Behalte jedes Wort, die Wortstellung und den Sinn exakt bei. Du darfst nur Satzzeichen (? ! …), Grossschreibung zur Betonung und 1-3 passende Emoji nahe der passenden Phrase hinzufügen. Nichts hinzufügen, weglassen oder umformulieren. Gib nur den Text zurück — ohne Anführungszeichen und Erklärungen.'
-        case '*'
-            echo 'Ты редактируешь сообщение, которое человек надиктовал голосом. Сохрани каждое слово, порядок слов и смысл точно как есть. Можно только расставить знаки препинания (? ! …), поменять регистр для нажима и вставить 1–3 уместных эмодзи рядом с фразой, к которой они подходят. Ничего не добавляй, не сокращай и не переписывай. Верни только отредактированный текст — без кавычек и пояснений.'
-    end
-end
-
-function dictate_emotion_key --argument-names backend
-    # Ключ для режима «эмоции». Порядок источников:
-    #   1. EMOTION_API_KEY в окружении — отладка или разовый чужой ключ;
-    #   2. кейринг Nata: .apiKeys.emotion, затем «родной» ключ провайдера
-    #      (.apiKeys.openrouter / .apiKeys.gemini);
-    #   3. авторизация OpenCode (~/.local/share/opencode/auth.json): ключ там
-    #      уже есть и обновляется самим OpenCode, поэтому не надо держать
-    #      вторую копию того же секрета в libsecret, которая тихо устареет.
-    # Печатает ключ и возвращает 0; 1 — ключа нет.
-    if test -n "$EMOTION_API_KEY"
-        printf '%s' $EMOTION_API_KEY
-        return 0
-    end
-    set -l secret (dictate_secrets | string collect)
-    set -l key ""
-    if test "$backend" = gemini
-        set key (echo "$secret" | jq -r '.apiKeys.emotion // .apiKeys.geminiDictation // .apiKeys.gemini // empty' 2>/dev/null)
-    else
-        set key (echo "$secret" | jq -r '.apiKeys.emotion // .apiKeys.openrouter // empty' 2>/dev/null)
-    end
-    if test -n "$key"
-        printf '%s' "$key"
-        return 0
-    end
-    set -l auth (wd_conf OPENCODE_AUTH ~/.local/share/opencode/auth.json)
-    if test -r "$auth"
-        set -l name openrouter
-        test "$backend" = gemini; and set name google
-        set key (jq -r --arg n "$name" '.[$n].key // empty' $auth 2>/dev/null)
-        if test -n "$key"
-            printf '%s' "$key"
-            return 0
-        end
-    end
-    return 1
-end
-
-function dictate_openrouter_generate --argument-names key instruction text
-    # OpenRouter, обычный /chat/completions. Модель по умолчанию — DeepSeek
-    # V4.1 Flash: на короткой фразе это доли копейки, и он заметно лучше
-    # слушается «ничего не переписывай», чем бесплатные модели. Бесплатную
-    # можно поставить в EMOTION_MODEL (имя с суффиксом :free), если денег
-    # на балансе нет вовсе.
-    set -l endpoint (wd_conf EMOTION_ENDPOINT https://openrouter.ai/api/v1/chat/completions)
-    set -l models $EMOTION_MODEL $EMOTION_MODEL_FALLBACK
-    set -l started (date +%s)
-    for m in $models
-        test -n "$m"; or continue
-        set -l base (jq -n --arg m "$m" --arg i "$instruction" --arg t "$text" \
-            '{model: $m, messages: [{role: "system", content: $i}, {role: "user", content: $t}], temperature: 0.6, max_tokens: 600}' 2>/dev/null)
-        test -n "$base"; or continue
-        # Сначала просим МОЛЧА: у «думающих» моделей иначе весь лимит уходит на
-        # reasoning, а content приходит пустым (проверено на DeepSeek V4.1
-        # Flash: 300 токенов размышлений и ноль текста, 0.3 с впустую).
-        # Модель, которая такого параметра не знает, ответит 400 — тогда
-        # переспрашиваем без него.
-        set -l ask_without_reasoning true
-        for attempt in 1 2 3
-            if test (math (date +%s) - $started) -ge 10
-                dictate_log "emotion: no answer within 10s — plain text"
-                return 1
-            end
-            set -l payload "$base"
-            if test "$ask_without_reasoning" = true
-                set payload (echo "$base" | jq -c '. + {reasoning: {enabled: false}}' 2>/dev/null)
-            end
-            set -l response (curl -s --max-time 12 "$endpoint" \
-                -H "Authorization: Bearer $key" \
-                -H "Content-Type: application/json" \
-                -H "HTTP-Referer: https://github.com/PHONE1X/nata" \
-                -H "X-Title: Nata dictation" \
-                -X POST -d "$payload" 2>/dev/null)
-            set -l out (echo "$response" | jq -r '.choices[0].message.content // empty' 2>/dev/null)
-            if test -n "$out"
-                printf '%s' "$out"
-                return 0
-            end
-            set -l err_code (echo "$response" | jq -r '.error.code // empty' 2>/dev/null)
-            set -l err_msg (echo "$response" | jq -r '.error.message // empty' 2>/dev/null | string sub -l 160)
-            dictate_log "emotion: openrouter $m attempt $attempt failed (code=$err_code $err_msg)"
-            if test "$err_code" = 400; and string match -qi '*reasoning*' -- "$err_msg"; and test "$ask_without_reasoning" = true
-                set ask_without_reasoning false
-                continue
-            end
-            # 401 — ключ не тот: ни повтор, ни другая модель не помогут.
-            # 402 — пустой баланс: бесплатная модель из $EMOTION_MODEL_FALLBACK
-            # всё ещё может отработать, поэтому не сдаёмся, а идём дальше.
-            if test "$err_code" = 401
-                return 1
-            end
-            if test "$err_code" = 402
-                break
-            end
-            sleep 0.4
-        end
-    end
-    return 1
-end
-
-function dictate_gemini_generate --argument-names key instruction text temperature
-    # Один короткий запрос к Gemini «текст → текст». Ключ приходит готовым
-    # (см. dictate_emotion_key), модель — из настроек Nata.
-    test -n "$key"; or return 2
-    set -l secret (dictate_secrets | string collect)
-    set -l model (echo "$secret" | jq -r '.apiKeys.geminiDictationModel // empty' 2>/dev/null)
-    # "__auto__" — та же настройка «модель выбирается сама», что у перевода;
-    # здесь достаточно дефолта, отдельный запрос списка моделей не нужен:
-    # неудачная модель просто уступит резервной.
-    if test -z "$model"; or test "$model" = __auto__
-        set model $GEMINI_MODEL_DEFAULT
-    end
-    set -l payload (jq -n --arg i "$instruction" --arg t "$text" --argjson temp $temperature \
-        '{contents: [{parts: [{text: ($i + "\n\n" + $t)}]}], generationConfig: {temperature: $temp}}' 2>/dev/null)
-    test -n "$payload"; or return 1
-    # Адрес вынесен в конфиг, чтобы можно было проверить режим на заглушке
-    # (DICTATE_GEMINI_ENDPOINT=http://127.0.0.1:.../models) без живого ключа.
-    set -l endpoint (wd_conf GEMINI_ENDPOINT https://generativelanguage.googleapis.com/v1beta/models)
-    # Бюджет на весь проход. Эмоции — украшение: если сеть/квота мешают,
-    # лучше через несколько секунд вставить обычный текст, чем держать окно
-    # пустым. Ретраи укладываются в этот потолок, а не живут своей жизнью.
-    set -l started (date +%s)
-
-    for try_model in $model $GEMINI_MODEL_FALLBACK
-        for attempt in 1 2 3
-            if test (math (date +%s) - $started) -ge 6
-                dictate_log "emotion: no answer within 6s — plain text"
-                return 1
-            end
-            set -l response (curl -s --max-time 10 \
-                "$endpoint/$try_model:generateContent" \
-                -H "x-goog-api-key: $key" \
-                -H "Content-Type: application/json" \
-                -X POST -d "$payload" 2>/dev/null)
-            set -l out (echo "$response" | jq -r '.candidates[0].content.parts[0].text // empty' 2>/dev/null)
-            if test -n "$out"
-                printf '%s' "$out"
-                return 0
-            end
-            set -l err_status (echo "$response" | jq -r '.error.status // empty' 2>/dev/null)
-            # Пустой ответ и гео-блок — не «плохая модель», а маршрут:
-            # короткая пауза и ещё попытка, модель не меняем.
-            if test -z "$response"; or test "$err_status" = FAILED_PRECONDITION
-                sleep 0.5
-                continue
-            end
-            # Перегрузка/квота: выгоднее сразу уйти на резервную модель.
-            if test "$err_status" = UNAVAILABLE; or test "$err_status" = RESOURCE_EXHAUSTED
-                sleep (math "0.4 * $attempt")
-                continue
-            end
-            break
-        end
-    end
-    return 1
-end
-
-function dictate_emotion --argument-names text lang
-    # «Эмоциональный» режим: текст уже распознан (и, если нужно, переведён),
-    # теперь модель добавляет интонацию. Провайдер — EMOTION_PROVIDER
-    # (auto → OpenRouter, если есть ключ, иначе Gemini). Защита от
-    # переписывания — по длине: эмодзи и знаки добавляют проценты, а не разы,
-    # поэтому выброс за пределы 75…190 % означает, что модель сочиняет или
-    # оборвалась. Такой ответ не берём: вставится классический текст.
-    set -l provider $EMOTION_PROVIDER
-    set -l key ""
-    if test "$provider" = auto
-        set key (dictate_emotion_key openrouter)
-        if test -n "$key"
-            set provider openrouter
-        else
-            set key (dictate_emotion_key gemini)
-            if test -n "$key"
-                set provider gemini
-            end
-        end
-    else
-        set key (dictate_emotion_key "$provider")
-    end
-    if test -z "$key"
-        # Ключа нет — режим работать не может. Сказать об этом один раз в час:
-        # молчаливая подмена на классику выглядит как «режим не работает».
-        set -l stamp $DICT_DIR/emotion_nokey_stamp
-        set -l now (date +%s)
-        set -l last 0
-        test -f $stamp; and set last (cat $stamp 2>/dev/null | string collect)
-        string match -qr '^[0-9]+$' -- "$last"; or set last 0
-        if test (math "$now - $last") -gt 3600
-            echo $now > $stamp 2>/dev/null
-            notify-send "Диктовка: режим эмоций" "Нет ключа для эмоций (OpenRouter или Gemini) — вставлен обычный текст."
-        end
-        dictate_log "emotion: no API key for provider $provider — plain text inserted"
-        return 1
-    end
-
-    set -l raw ""
-    set -l rc 1
-    switch "$provider"
-        case gemini
-            set raw (dictate_gemini_generate "$key" (dictate_emotion_prompt "$lang") "$text" 0.7)
-            set rc $status
-        case '*'
-            set raw (dictate_openrouter_generate "$key" (dictate_emotion_prompt "$lang") "$text")
-            set rc $status
-    end
-    set -l out (string collect -- $raw)
-    if test $rc -ne 0; or test -z "$out"
-        return 1
-    end
-    # Обёртки, которыми модель иногда грешит: кавычки вокруг ответа и ```-блок.
-    set out (string trim -- "$out" \
-        | string replace -r '^```[a-zA-Z]*\n?' '' \
-        | string replace -r '\n?```$' '' \
-        | string trim | string collect)
-    set -l in_len (string length -- "$text")
-    set -l out_len (string length -- "$out")
-    if test $in_len -gt 0
-        set -l ratio (math "round($out_len * 100 / $in_len)")
-        if test $ratio -lt 75
-            dictate_log "emotion: response $out_len chars vs $in_len — looks truncated, keeping plain text"
-            return 1
-        end
-        if test $ratio -gt 190
-            dictate_log "emotion: response $out_len chars vs $in_len — looks rewritten, keeping plain text"
-            return 1
-        end
-    end
-    printf '%s' "$out"
 end
 
 
@@ -1646,7 +774,7 @@ function dictate_insert_text --argument-names text target_addr
     # Требует пакета xsel. Без него строка просто пропускается, и поведение
     # остаётся прежним.
     if type -q xsel
-        printf '%s' "$text" | xsel --clipboard --input 2>/dev/null
+        printf "%s" "$text" | timeout 2 xsel --clipboard --input 2>/dev/null
         dictate_log "xsel mirror exit=$status"
     else
         dictate_log "xsel not installed — OpenCode will not see the dictated text"
@@ -1727,7 +855,7 @@ function dictate_run_worker
         end
 
         dictate_process_job $jobs[1]
-        # Под тем же локом, под которым --set-lang переписывает job-файлы.
+        # Под тем же локом, под которым воркер удаляет готовые job-файлы.
         flock $JOBS_LOCK rm -f $jobs[1]
         dictate_sync_state
     end
@@ -1840,10 +968,18 @@ function dictate_whisper_once --argument-names wav out
     # тишину», и по тексту эти два случая неразличимы.
     set -g DICTATE_CHUNK_TEXT ""
     rm -f $out.txt
-    env $WHISPER_ENV $WHISPER_BIN $WHISPER_FLAGS -m $MODEL -f $wav -l ru -nt -otxt -of $out \
+    # Тихая речь: выравниваем громкость до whisper, иначе VAD режет слова,
+    # сказанные вполголоса, а модель галлюцинирует на слабом сигнале.
+    set -l norm $out-norm.wav
+    set -l in_wav $wav
+    if ffmpeg -nostdin -v error -y -i $wav -af "$WHISPER_FILTER" -ar 16000 -ac 1 $norm 2>/dev/null
+        set in_wav $norm
+    end
+    env $WHISPER_ENV $WHISPER_BIN $WHISPER_FLAGS -m $MODEL -f $in_wav -l ru -nt -otxt -of $out \
         --prompt (dictate_prompt) \
         --vad --vad-model $VAD_MODEL >/dev/null 2>&1
     set -l rc $status
+    rm -f $norm
     if test $rc -ne 0
         # Сброс видеокарты убивает whisper сигналом, то есть кодом 128+N
         # (SIGABRT даёт 134). Тишина — это код 0 и пустой файл, сюда она
@@ -1910,19 +1046,44 @@ function dictate_transcribe_cloud --argument-names out seq model key
         # Нормальный ответ на 10-секундную фразу — 1.5-2.5 с; первый живой
         # запуск поймал зависшее соединение (http=000) и прождал 15 с впустую,
         # отсюда и короткий потолок, и отдельный таймаут на соединение.
-        set -l tmo (math "max(8, round(($bytes - 44) / 32000 * 0.3 + 6))")
+        set -l tmo (math "max(5, round(($bytes - 44) / 32000 * 0.15 + 3.5))")
         # FLAC без потерь и примерно вдвое легче WAV — меньше ждать аплоада.
         set -l up $c
-        if ffmpeg -nostdin -v error -y -i $c -c:a flac $tmp/$i.flac 2>/dev/null
+        # Хвост тишины у последнего куска: облачные модели любят обрезать
+        # последнее слово, если файл кончается сразу за речью.
+        set -l padf anull
+        test $i -eq $n; and set padf apad=pad_dur=0.8
+        if ffmpeg -nostdin -v error -y -i $c -af $padf -c:a flac $tmp/$i.flac 2>/dev/null
             set up $tmp/$i.flac
         end
-        curl -s --connect-timeout 4 --max-time $tmo -o $tmp/$i.json \
-            -w '%{http_code} curl=%{exitcode} %{time_total}s' \
-            https://openrouter.ai/api/v1/audio/transcriptions \
-            -H "Authorization: Bearer $key" \
-            -F "model=$model" -F language=ru \
-            --form-string "prompt=$prompt" \
-            -F "file=@$up" > $tmp/$i.code 2>/dev/null &
+        # 402 «would exceed your available credits given your in-flight
+        # requests» приходит, когда много кусков улетает разом: OpenRouter
+        # резервирует кредиты под каждый запрос в полёте. Это временно —
+        # поэтому кусок повторяем в облаке с нарастающей паузой, а не
+        # сразу уходим в локальный whisper (которого может не быть).
+        begin
+            set -l attempt 0
+            while test $attempt -lt 5
+                set attempt (math $attempt + 1)
+                curl -s --connect-timeout 4 --max-time $tmo -o $tmp/$i.json \
+                    -w '%{http_code} curl=%{exitcode} %{time_total}s' \
+                    https://openrouter.ai/api/v1/audio/transcriptions \
+                    -H "Authorization: Bearer $key" \
+                    -F "model=$model" -F language=ru \
+                    --form-string "prompt=$prompt" \
+                    -F "file=@$up" > $tmp/$i.code 2>/dev/null
+                set -l hc (string split -f1 ' ' -- (cat $tmp/$i.code 2>/dev/null))
+                test "$hc" = 200; and break
+                test "$hc" = 400; and break
+                test "$hc" = 401; and break
+                # Зависший запрос (000) повторяем сразу, без паузы: обычный
+                # ответ приходит за 1-4 с, зависший так и так не придёт.
+                if test $attempt -lt 5; and test "$hc" != 000
+                    sleep (math "$attempt * 2")
+                end
+            end
+        end &
+        sleep 0.3
     end
     wait
 
@@ -1944,6 +1105,12 @@ function dictate_transcribe_cloud --argument-names out seq model key
         end
         if test "$ok" = false
             set -l err (jq -r '.error.message // empty' $tmp/$i.json 2>/dev/null | string sub -l 200)
+            if not test -f $MODEL
+                dictate_log "  cloud chunk $i/$n failed (http=$code_line $err) — local model missing, no fallback"
+                rm -rf $tmp
+                set -g DICTATE_STT_USED "cloud:$model(failed)"
+                return 1
+            end
             dictate_log "  cloud chunk $i/$n failed (http=$code_line $err) — local whisper"
             set fallbacks (math "$fallbacks + 1")
             if not dictate_whisper_with_retry $chunks[$i] $out-c$i "chunk $i/$n (local fallback)"
@@ -1968,7 +1135,7 @@ function dictate_transcribe_cloud --argument-names out seq model key
             set -l cbytes (stat -c %s $chunks[$i] 2>/dev/null; or echo 0)
             set -l csecs (math -s2 "($cbytes - 44) / 32000")
             set -l tlen (string length -- "$text")
-            if test (math "round($csecs * 100)") -ge 300
+            if test (math "round($csecs * 100)") -ge 300; and test -f $MODEL
                 set -l ssecs $csecs
                 set -l spoken ($SPLIT_SCRIPT --speech-seconds $chunks[$i] 2>/dev/null | string trim | string collect)
                 if string match -qr '^[0-9]+(?:\.[0-9]+)?$' -- "$spoken"
@@ -2138,11 +1305,9 @@ function dictate_process_job --argument-names job
     set -l addr (echo $spec | jq -r '.target_addr // empty')
     set -l title (echo $spec | jq -r '.target_title // empty')
     set -l class (echo $spec | jq -r '.target_class // empty')
-    set -l lang (echo $spec | jq -r '.lang // "ru"')
-    set -l mode (echo $spec | jq -r '.mode // "classic"')
     set -l out $DICT_DIR/out-$seq
 
-    dictate_log "JOB $seq start: lang=$lang mode=$mode target=$addr \"$title\" wav=$wav"
+    dictate_log "JOB $seq start: target=$addr \"$title\" wav=$wav"
 
     if not test -s "$wav"
         dictate_log "JOB $seq: no audio file"
@@ -2153,8 +1318,8 @@ function dictate_process_job --argument-names job
 
     # Длительность записи и время каждого этапа пишутся в лог (строка TIMING
     # ниже). Без этого «диктовка тормозит» невозможно разобрать: непонятно,
-    # ушло время в whisper, в перевод или во вставку, — а лечатся они
-    # по-разному. `date +%s.%N` вместо целых секунд, потому что тёплый перевод
+    # ушло время в whisper, в эмоции или во вставку, — а лечатся они
+    # по-разному. `date +%s.%N` вместо целых секунд, потому что тёплый проход
     # укладывается в доли секунды и на целых числах выглядел бы нулём.
     set -l t_start (date +%s.%N)
     # Длительность считается из размера файла, а не через soxi/ffprobe: формат
@@ -2166,6 +1331,19 @@ function dictate_process_job --argument-names job
     # Сравнение через round(x*100): fish math не умеет операторы сравнения,
     # а test работает только с целыми — поэтому сравниваем сотые доли как int.
     test (math "round($audio_secs * 100)") -lt 0; and set audio_secs 0
+
+    # Микрофон может отдавать цифровую тишину (все нули): на этой машине так
+    # «залипает» виртуальный вход EasyEffects (DeepFilterNet не успевает и
+    # замолкает) — whisper получает мёртвый файл и отвечает «Ничего не
+    # распознано», будто виноват он. Уровень проверяем ДО распознавания:
+    # рабочий микрофон в тихой комнате даёт -60…-45 дБ, все нули — это -91 дБ.
+    set -l peak_db (dictate_peak_db $wav)
+    if test -n "$peak_db"; and test (math "round($peak_db)") -le -80
+        dictate_log "JOB $seq: SILENT input (peak $peak_db dB) — audio path dead, restarting easyeffects"
+        notify-send "Диктовка: микрофон молчит" "Аудиотракт не отдаёт звук (обычно залип EasyEffects). Перезапускаю обработку — повтори SUPER+U."
+        systemctl --user restart easyeffects.service >/dev/null 2>&1 &
+        return
+    end
 
     # VAD (Silero) отсекает тишину/шум ДО декодера — без него whisper на
     # пустом или зашумлённом хвосте записи дописывает выученные по YouTube
@@ -2213,62 +1391,18 @@ function dictate_process_job --argument-names job
         return
     end
 
-    # Язык могли поменять из попапа, пока шло распознавание (--set-lang
-    # переписывает job-файл) — берём самый свежий.
-    set -l fresh_lang (jq -r '.lang // empty' $job 2>/dev/null)
-    if test -n "$fresh_lang"; and test "$fresh_lang" != "$lang"
-        dictate_log "JOB $seq: language changed during recognition: $lang -> $fresh_lang"
-        set lang $fresh_lang
-    end
-    # То же для режима текста: пока шло распознавание, в попапе могли
-    # переключить «эмоции» — применяем к этому заданию ещё до вставки.
-    set -l fresh_mode (jq -r '.mode // empty' $job 2>/dev/null)
-    if test -n "$fresh_mode"; and test "$fresh_mode" != "$mode"
-        dictate_log "JOB $seq: text mode changed during recognition: $mode -> $fresh_mode"
-        set mode $fresh_mode
-    end
-
-    if test "$lang" != ru
-        set -l translated (dictate_translate "$text" "$lang")
-        if test -n "$translated"
-            set text "$translated"
-        else
-            set -l reason "причина неизвестна"
-            if test -f /tmp/dictate_last_error
-                set reason (cat /tmp/dictate_last_error | string collect)
-            end
-            notify-send "Диктовка: перевод не удался" "Вставлен русский текст.\n$reason"
-        end
-    end
-    set -l t_translate (date +%s.%N)
-
-    # Эмоции — ПОСЛЕ перевода: модель работает уже с текстом на языке окна, и
-    # эмодзи/знаки не мешают переводчику. Если модель не ответила или ответ
-    # похож на переписанный, text остаётся классическим — диктовка никогда не
-    # теряется из-за необязательного украшения.
-    if test "$mode" = emotional
-        set -l emotional (dictate_emotion "$text" "$lang" | string collect)
-        if test -n "$emotional"
-            set text "$emotional"
-        else
-            dictate_log "JOB $seq: emotion pass failed — inserting plain text"
-        end
-    end
-    set -l t_emotion (date +%s.%N)
 
     # Одна строка на задание, читаемая глазами и грепаемая скриптом. xN — это
     # во сколько раз распознавание быстрее реального времени: именно оно
     # показывает, стоит ли трогать whisper, а не абсолютные секунды, которые
     # зависят от длины записи.
     set -l d_whisper (math -s2 "$t_whisper - $t_start")
-    set -l d_translate (math -s2 "$t_translate - $t_whisper")
-    set -l d_emotion (math -s2 "$t_emotion - $t_translate")
-    set -l d_total (math -s2 "$t_emotion - $t_start")
+    set -l d_total (math -s2 "(date +%s.%N) - $t_start")
     set -l rt ""
     if test (math "round($audio_secs * 100)") -gt 0
         set rt " ("(math -s1 "$audio_secs / $d_whisper")"x realtime)"
     end
-    dictate_log "JOB $seq TIMING: audio "(math -s1 $audio_secs)"s | whisper $d_whisper""s$rt | translate $d_translate""s | emotion $d_emotion""s | total $d_total""s | stt $DICTATE_STT_USED | lang $lang | mode $mode"
+    dictate_log "JOB $seq TIMING: audio "(math -s1 $audio_secs)"s | whisper $d_whisper""s$rt | total $d_total""s | stt $DICTATE_STT_USED"
 
     # Пункт 4 в шапке файла: если окно-получатель прямо сейчас на экране —
     # вставляем как обычно, никакой разницы для пользователя. Если нет —
@@ -2291,8 +1425,8 @@ function dictate_process_job --argument-names job
     end
     if test "$defer" = true
         jq -n -c --arg addr "$addr" --arg title "$title" --arg cls "$class" \
-            --arg lang "$lang" --arg text "$text" --arg mode "$mode" --argjson qa (date +%s) \
-            '{addr: $addr, title: $title, cls: $cls, lang: $lang, mode: $mode, text: $text, queued_at: $qa}' \
+            --arg text "$text" --argjson qa (date +%s) \
+            '{addr: $addr, title: $title, cls: $cls, text: $text, queued_at: $qa}' \
             > $PENDING_DIR/$seq.json.tmp 2>/dev/null
         mv $PENDING_DIR/$seq.json.tmp $PENDING_DIR/$seq.json 2>/dev/null
         dictate_log "JOB $seq: $defer_reason — deferred to \"$title\", waiting for natural refocus"
@@ -2379,44 +1513,36 @@ function dictate_start
         set class $p[3]
     end
 
-    set -l keymap (wd_wm_keymap)
-
     echo $seq > $LOCKDIR/seq
     echo $wav > $LOCKDIR/wav
     echo $addr > $LOCKDIR/target_addr
     echo $title > $LOCKDIR/target_title
     echo $class > $LOCKDIR/target_class
-    echo $keymap > $LOCKDIR/keymap
-    # Закреплённый за окном/приложением язык важнее раскладки.
-    set -l pin (dictate_pin_lookup "$addr" "$class")
-    if test -n "$pin"
-        set -l pp (string split \t -- "$pin")
-        echo $pp[1] > $LOCKDIR/lang
-        echo $pp[2] > $LOCKDIR/lang_pinned
-    else
-        dictate_lang_code "$keymap" > $LOCKDIR/lang
-    end
-    # Режим текста (классика/эмоции) фиксируется вместе с языком: закреплён за
-    # окном/приложением, иначе общий дефолт из конфига (см. $EMOTION_MODE_DEFAULT).
-    set -l mpin (dictate_mode_lookup "$addr" "$class")
-    if test -n "$mpin"
-        set -l mpp (string split \t -- "$mpin")
-        echo $mpp[1] > $LOCKDIR/mode
-        echo $mpp[2] > $LOCKDIR/mode_pinned
-    else
-        echo $EMOTION_MODE_DEFAULT > $LOCKDIR/mode
-    end
     date +%s > $LOCKDIR/started_at
 
-    pw-record --rate 16000 --channels 1 --format s16 $wav &
+    # Пишем с виртуального входа EasyEffects (шумодав, компрессор), если он
+    # поднят и не отключён RECORD_TARGET=default; иначе — микрофон по умолчанию.
+    set -l rec_target (wd_conf RECORD_TARGET easyeffects_source)
+    set -l rec_args
+    if test "$rec_target" != default; and pactl list short sources 2>/dev/null | string match -q "*$rec_target*"
+        set rec_args --target $rec_target
+    end
+    pw-record $rec_args --rate 16000 --channels 1 --format s16 $wav &
     echo $last_pid > $LOCKDIR/pw.pid
 
-    dictate_log "START $seq: target=$addr [$class] \"$title\" layout=$keymap mode="(cat $LOCKDIR/mode 2>/dev/null)
-    dictate_sync_state
+    # Вторая дорожка — сырой микрофон, параллельно с обработанной. Стоит
+    # копейки (16 кГц моно = 32 КБ/с), зато если EasyEffects отдаст тишину,
+    # на стопе возьмём её и диктовка не потеряется.
+    set -l raw_target (dictate_raw_source)
+    if test -n "$raw_target"; and test "$raw_target" != "$rec_target"
+        set -l raw_wav (dictate_raw_wav $wav)
+        echo $raw_wav > $LOCKDIR/raw_wav
+        pw-record --target $raw_target --rate 16000 --channels 1 --format s16 $raw_wav &
+        echo $last_pid > $LOCKDIR/pw_raw.pid
+    end
 
-    # Следим за раскладкой окна-получателя до конца записи. Watcher умирает
-    # сам, когда пропадает $LOCKDIR, — убивать его отдельно не нужно.
-    fish $SELF --watch $LOCKDIR "$addr" >/dev/null 2>&1 &
+    dictate_log "START $seq: target=$addr [$class] \"$title\""
+    dictate_sync_state
 end
 
 function dictate_stop
@@ -2425,29 +1551,47 @@ function dictate_stop
     set -l addr (cat $LOCKDIR/target_addr 2>/dev/null)
     set -l title (cat $LOCKDIR/target_title 2>/dev/null)
     set -l class (cat $LOCKDIR/target_class 2>/dev/null)
-    set -l keymap (cat $LOCKDIR/keymap 2>/dev/null)
-    set -l lang (cat $LOCKDIR/lang 2>/dev/null)
-    set -l mode (cat $LOCKDIR/mode 2>/dev/null)
 
     test -n "$seq"; or set seq (dictate_next_seq)
     test -n "$wav"; or set wav $DICT_DIR/rec-$seq.wav
-    test -n "$lang"; or set lang ru
-    test -n "$mode"; or set mode $EMOTION_MODE_DEFAULT
 
     # dictate_kill_lock ждёт выхода pw-record (см. dictate_kill_pid), так что
     # заголовок WAV к этому моменту уже дописан — фиксированная пауза не нужна.
     dictate_kill_lock
 
+    # Какую дорожку распознавать: основную (через EasyEffects — их шумодав и
+    # эквалайзер) или сырой микрофон. Меняем только если основная молчит
+    # цифровой тишиной, а сырая звучит; в обычном случае остаётся обработанная.
+    set -l raw_wav (dictate_raw_wav $wav)
+    if test -f $raw_wav
+        set -l pk (dictate_peak_db $wav)
+        set -l pk_raw (dictate_peak_db $raw_wav)
+        set -l primary_dead 0
+        set -l raw_alive 0
+        if test -n "$pk"; and test (math "round($pk)") -le -80
+            set primary_dead 1
+        end
+        if test -n "$pk_raw"; and test (math "round($pk_raw)") -gt -80
+            set raw_alive 1
+        end
+        dictate_log "STOP $seq: track peaks primary=$pk dB raw=$pk_raw dB"
+        if test $primary_dead -eq 1; and test $raw_alive -eq 1
+            mv -f $raw_wav $wav
+            dictate_log "STOP $seq: EasyEffects track silent — using raw mic"
+        else
+            rm -f $raw_wav
+        end
+    end
+
     # Публикация задания атомарна (mv), чтобы воркер не подхватил
     # недописанный файл.
     jq -n -c --arg wav "$wav" --arg addr "$addr" --arg title "$title" \
-        --arg class "$class" --arg keymap "$keymap" --arg lang "$lang" \
-        --arg mode "$mode" \
-        '{wav: $wav, target_addr: $addr, target_title: $title, target_class: $class, keymap: $keymap, lang: $lang, mode: $mode}' \
+        --arg class "$class" \
+        '{wav: $wav, target_addr: $addr, target_title: $title, target_class: $class}' \
         > $QUEUE_DIR/$seq.job.tmp 2>/dev/null
     mv $QUEUE_DIR/$seq.job.tmp $QUEUE_DIR/$seq.job 2>/dev/null
 
-    dictate_log "STOP $seq: queued (lang=$lang mode=$mode target=$addr \"$title\")"
+    dictate_log "STOP $seq: queued (target=$addr \"$title\")"
     dictate_sync_state
 
     dictate_run_worker
@@ -2488,9 +1632,6 @@ switch "$argv[1]"
     case --retry-failed
         dictate_retry_failed
         exit 0
-    case --watch
-        dictate_layout_watcher $argv[2] "$argv[3]"
-        exit 0
     case --sync
         test -n "$argv[2]"; and sleep $argv[2]
         dictate_sync_state
@@ -2498,23 +1639,12 @@ switch "$argv[1]"
     case --run-pending-watcher
         dictate_run_pending_watcher
         exit 0
-    case --set-lang
-        dictate_set_lang "$argv[2]" "$argv[3]" "$argv[4]" "$argv[5]"
-        exit $status
-    case --effective-lang
-        dictate_effective_lang "$argv[2]" "$argv[3]" "$argv[4]"
+    case --set-lang --effective-lang --watch --set-mode --effective-mode --emotion
+        # Убрано 18.11.2026: выбора языка, слежения за раскладкой и режима
+        # «текстайл» (эмоции) в диктовке больше нет. Старые вызовы (например,
+        # из ещё не перезапущенного виджета) не должны запускать запись.
+        echo "this option was removed: dictation inserts plain Russian text" >&2
         exit 0
-    case --set-mode
-        dictate_set_mode "$argv[2]" "$argv[3]" "$argv[4]" "$argv[5]"
-        exit $status
-    case --effective-mode
-        dictate_effective_mode "$argv[2]" "$argv[3]"
-        exit 0
-    case --emotion
-        # Диагностика: прогнать строку через режим «эмоции» и напечатать, что
-        # вернулось. Второй аргумент — язык промпта (ru/en/uk/de), можно не давать.
-        dictate_emotion "$argv[2]" "$argv[3]"
-        exit $status
     case --cancel
         set -l what $argv[2]
         test -n "$what"; or set what all
@@ -2559,8 +1689,13 @@ end
 set -l unfinished (find $FAILED_DIR -maxdepth 1 -type f -name '*.job' 2>/dev/null)
 if test (count $unfinished) -gt 0
     dictate_log "unfinished recordings waiting in $FAILED_DIR: "(count $unfinished)
-    notify-send "Диктовка" \
-        "Незаконченных записей: "(count $unfinished)". Дораспознать: whisper-dictate --retry-failed"
+    # Не чаще раза в 6 часов: раньше уведомление выскакивало на каждое нажатие.
+    set -l stamp $DICT_DIR/unfinished-notified
+    if not test -f $stamp; or test (math (date +%s) - (stat -c %Y $stamp)) -gt 21600
+        touch $stamp
+        notify-send "Диктовка" \
+            "Незаконченных записей: "(count $unfinished)". Дораспознать: whisper-dictate --retry-failed"
+    end
 end
 
 if mkdir $LOCKDIR 2>/dev/null

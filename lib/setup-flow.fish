@@ -8,9 +8,8 @@ end
 
 function wd_flow_keys
     set -l pick (ui_menu "API-ключи" \
-        openrouter "OpenRouter — облачное распознавание и перевод" \
-        deepl "DeepL — перевод" \
-        gemini "Google Gemini — перевод" \
+        openrouter "OpenRouter — облачное распознавание" \
+        gemini "Google Gemini — облачное распознавание" \
         back "Назад")
     test -n "$pick"; and test "$pick" != back; or return 0
     set -l v (ui_secret "Ключ $pick")
@@ -39,17 +38,6 @@ function wd_flow_stt
         case '*'; return 0
     end
     ui_info "Готово" "Режим распознавания записан в $WD_USER_CONF."
-end
-
-function wd_flow_translate
-    set -l pick (ui_menu "Перевод (когда раскладка не русская)" \
-        gemini "Google Gemini" \
-        deepl "DeepL" \
-        local "Локальный (нужен TRANSLATE_SCRIPT)" \
-        back "Назад")
-    test -n "$pick"; and test "$pick" != back; or return 0
-    wd_conf_set TRANSLATE_PROVIDER $pick
-    ui_info "Готово" "Провайдер перевода: $pick."
 end
 
 function wd_flow_models
@@ -116,7 +104,6 @@ function wd_flow_main
             test "Проверка установки" \
             keys "API-ключи" \
             stt "Распознавание речи (локально / облако)" \
-            translate "Провайдер перевода" \
             models "Модели whisper (пути к файлам)" \
             bind "Горячая клавиша" \
             qs-ii "Интеграция с Logical Impulse (ii)" \
@@ -127,7 +114,6 @@ function wd_flow_main
             case test; wd_flow_capture "Проверка" wd_selftest
             case keys; wd_flow_keys
             case stt; wd_flow_stt
-            case translate; wd_flow_translate
             case models; wd_flow_models
             case bind; wd_flow_bind
             case qs-ii; wd_flow_qs ii

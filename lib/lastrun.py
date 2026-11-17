@@ -23,13 +23,41 @@ import re
 import sys
 
 DEFAULT_LOG = "~/.local/state/dictate/dictate.log"
-TIMING = re.compile(
-    r"TIMING:\s*audio\s+(?P<audio>[\d.]+)s\s*\|\s*whisper\s+(?P<whisper>[\d.]+)s"
-    r"(?:\s*\((?P<rate>[\d.]+)x[^\)]*\))?\s*\|\s*translate\s+(?P<translate>[\d.]+)s"
-    r"(?:\s*\|\s*emotion\s+(?P<emotion>[\d.]+)s)?"
-    r"\s*\|\s*total\s+(?P<total>[\d.]+)s\s*\|\s*stt\s+(?P<stt>.+?)\s*\|\s*lang\s+(?P<lang>\S+)"
-    r"(?:\s*\|\s*mode\s+(?P<mode>\S+))?")
+TIMING_MARK = "TIMING:"
+STAGE = re.compile(r"^(?P<key>[A-Za-z_]+)\s+(?P<value>.+)$")
 CHUNK = re.compile(r"cloud chunk \d+/\d+ failed \((?P<detail>.*?)\)\s*(?:—|-|$)")
+
+
+def number(value):
+    """«3.19s (21.3x realtime)» -> «3.19»; пусто, если числа нет."""
+    match = re.match(r"[\d.]+", value or "")
+    return match.group(0) if match else ""
+
+
+def parse_timing(value):
+    """Строка TIMING: делится по «|» на стадии «ключ значение».
+
+    Формат стадий менялся (появлялись и уходили лишние шаги), поэтому
+    разбираем по именам, а не одной жёсткой регуляркой: незнакомую стадию
+    просто пропускаем, а нужные поля достаём по ключу.
+    """
+    stages = {}
+    for part in value.split("|"):
+        match = STAGE.match(part.strip())
+        if match:
+            stages.setdefault(match.group("key").lower(), match.group("value").strip())
+    audio = number(stages.get("audio"))
+    whisper = number(stages.get("whisper"))
+    if not audio or not whisper:
+        return None
+    # Незнакомые старые стадии журнала просто пропускаем (см. докстроку).
+    return {
+        "audio": audio,
+        "whisper": whisper,
+        "total": number(stages.get("total")),
+        "stt": stages.get("stt", ""),
+        "lang": stages.get("lang", ""),
+    }
 
 
 def read_lines(path, limit=4000):
@@ -46,9 +74,11 @@ def parse(lines):
     timing_index = None
     timing = None
     for index in range(len(lines) - 1, -1, -1):
-        match = TIMING.search(lines[index])
-        if match:
-            timing = match.groupdict()
+        if TIMING_MARK not in lines[index]:
+            continue
+        parsed = parse_timing(lines[index].split(TIMING_MARK, 1)[1])
+        if parsed:
+            timing = parsed
             timing_index = index
             break
     if not timing:
@@ -57,7 +87,7 @@ def parse(lines):
     reason = ""
     start = 0
     for index in range(timing_index - 1, -1, -1):
-        if "TIMING:" in lines[index]:
+        if TIMING_MARK in lines[index]:
             start = index
             break
     for index in range(timing_index - 1, start - 1, -1):
@@ -104,16 +134,7 @@ def describe(data):
             speed = f", {audio:.0f} с речи за {whisper:.1f} с ({audio / whisper:.0f}× быстрее)"
     except (TypeError, ValueError):
         pass
-    # Режим текста — чтобы в окне настройки было видно, почему текст пришёл с
-    # эмодзи (или почему их нет, хотя режим включён: значит не ответил Gemini).
-    mode = ""
-    if timing.get("mode") == "emotional":
-        mode = ", режим эмоций"
-        try:
-            mode += f" (подготовка {float(timing['emotion']):.1f} с)"
-        except (TypeError, ValueError, KeyError):
-            pass
-    return f"Последний раз: {where}{speed}{mode}."
+    return f"Последний раз: {where}{speed}."
 
 
 def main():

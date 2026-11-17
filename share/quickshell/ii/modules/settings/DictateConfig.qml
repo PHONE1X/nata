@@ -65,44 +65,6 @@ ContentPage {
     }
 
     ContentSection {
-        icon: "translate"
-        title: Translation.tr("Translation")
-
-        ConfigSelectionArray {
-            currentValue: page.conf.TRANSLATE_PROVIDER ?? ""
-            onSelected: newValue => page.setConf("TRANSLATE_PROVIDER", newValue)
-            options: [
-                { displayName: Translation.tr("Off"), icon: "block", value: "" },
-                { displayName: "Gemini", icon: "auto_awesome", value: "gemini" },
-                { displayName: "DeepL", icon: "language", value: "deepl" },
-                { displayName: Translation.tr("Local"), icon: "computer", value: "local" }
-            ]
-        }
-    }
-
-    ContentSection {
-        icon: "mood"
-        title: Translation.tr("Text style")
-
-        ConfigSelectionArray {
-            currentValue: page.conf.EMOTION_MODE ?? "classic"
-            onSelected: newValue => page.setConf("EMOTION_MODE", newValue)
-            options: [
-                { displayName: Translation.tr("Plain text"), icon: "article", value: "classic" },
-                { displayName: Translation.tr("With emotions"), icon: "mood", value: "emotional" }
-            ]
-        }
-
-        StyledText {
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            font.pixelSize: Appearance.font.pixelSize.small
-            color: Appearance.colors.colSubtext
-            text: Translation.tr("Emotions add punctuation, emphasis and a few emoji without changing the words. Uses OpenRouter (DeepSeek, with a free model as fallback) or Gemini; pinned per window or app in the dictation popup.")
-        }
-    }
-
-    ContentSection {
         icon: "tune"
         title: Translation.tr("Models and keys")
 

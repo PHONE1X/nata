@@ -1,4 +1,4 @@
-"""Загрузка файлов с прогрессом для whisper-dictate (модели whisper, VAD, OPUS-MT).
+"""Загрузка файлов с прогрессом для whisper-dictate (модели whisper, VAD).
 
 Прогресс печатается строками «PROGRESS <процент>» — их читает GUI.
 WD_HF_BASE_URL подменяет https://huggingface.co (тесты кладут туда file://).
@@ -6,7 +6,7 @@ WD_HF_BASE_URL подменяет https://huggingface.co (тесты кладу�
 import os
 import urllib.request
 
-BASE_URL = os.environ.get("WD_HF_BASE_URL") or os.environ.get("WD_MT_BASE_URL") or "https://huggingface.co"
+BASE_URL = os.environ.get("WD_HF_BASE_URL") or "https://huggingface.co"
 AGENT = {"User-Agent": "nata-whisper-dictate"}
 
 

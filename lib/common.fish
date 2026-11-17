@@ -5,7 +5,7 @@
 #   окружение DICTATE_<КЛЮЧ>  >  ~/.config/whisper-dictate/dictate.conf
 #   >  /etc/whisper-dictate/dictate.conf  >  дефолт в коде.
 # Секреты:
-#   окружение (OPENROUTER_API_KEY, DEEPL_API_KEY, GEMINI_API_KEY)
+#   окружение (OPENROUTER_API_KEY, GEMINI_API_KEY)
 #   >  ~/.config/whisper-dictate/secrets.env  >  libsecret (кейринг).
 # Файлы НЕ source-ятся: значения разбираются построчно, чтобы чужой конфиг
 # не мог выполнить код.
@@ -64,23 +64,20 @@ function wd_keyring_json
 end
 
 # Единый JSON {apiKeys:{...}}: кейринг < secrets.env < окружение; несекретные
-# настройки (TRANSLATE_PROVIDER, STT, GEMINI_MODEL) из dictate.conf перебивают кейринг.
+# настройки (STT, GEMINI_MODEL) из dictate.conf перебивают кейринг.
 function wd_secrets_json
     set -l kr (wd_keyring_json | string collect)
     test -n "$kr"; or set kr '{}'
     set -l or_k (wd_pick_secret OPENROUTER_API_KEY)
-    set -l dl_k (wd_pick_secret DEEPL_API_KEY)
     set -l gm_k (wd_pick_secret GEMINI_API_KEY)
-    env WD_KR="$kr" WD_OR="$or_k" WD_DL="$dl_k" WD_GM="$gm_k" \
-        WD_PROV=(wd_conf TRANSLATE_PROVIDER) WD_STT=(wd_conf STT) WD_GMODEL=(wd_conf GEMINI_MODEL) \
+    env WD_KR="$kr" WD_OR="$or_k" WD_GM="$gm_k" \
+        WD_STT=(wd_conf STT) WD_GMODEL=(wd_conf GEMINI_MODEL) \
         jq -nc '
         (env.WD_KR | fromjson? // {}) as $kr
         | $kr
         | .apiKeys = (.apiKeys // {})
         | if env.WD_OR != "" then .apiKeys.openrouter = env.WD_OR else . end
-        | if env.WD_DL != "" then .apiKeys.deepl = env.WD_DL else . end
         | if env.WD_GM != "" then .apiKeys.gemini = env.WD_GM else . end
-        | if env.WD_PROV != "" then .apiKeys.dictationProvider = env.WD_PROV else . end
         | if env.WD_STT != "" then .apiKeys.dictationStt = env.WD_STT else . end
         | if env.WD_GMODEL != "" then .apiKeys.geminiDictationModel = env.WD_GMODEL else . end' 2>/dev/null
     or echo '{"apiKeys":{}}'

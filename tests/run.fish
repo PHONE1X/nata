@@ -61,6 +61,10 @@ printf 'sk-file-or' | $S key openrouter --env >/dev/null
 check "secrets.env перебивает кейринг" test (fish -c "source $repo/lib/setup-core.fish; wd_key_get openrouter") = sk-file-or
 check "env перебивает secrets.env" test (env OPENROUTER_API_KEY=sk-env fish -c "source $repo/lib/setup-core.fish; wd_key_get openrouter") = sk-env
 check "secrets.env права 600" test (stat -c %a $XDG_CONFIG_HOME/whisper-dictate/secrets.env) = 600
+# Строка от снятой функции осталась в файле: не мешает и не требует чистки.
+printf 'DEEPL_API_KEY=stale\n' >>$XDG_CONFIG_HOME/whisper-dictate/secrets.env
+check "старая строка secrets.env не мешает чтению" test (fish -c "source $repo/lib/setup-core.fish; wd_key_get openrouter") = sk-file-or
+check "старая строка не попадает в список ключей" not string match -q '*deepl*' -- ($S keys --list)
 for i in 1 2 3 4 5 6 7 8 9 10
     printf "v$i" | fish $S key slot$i >/dev/null 2>&1 &
 end
@@ -131,7 +135,7 @@ set -gx DICTATE_DRY_RUN 1
 ffmpeg -loglevel error -f lavfi -i "sine=frequency=440:duration=2" -ar 16000 -ac 1 -c:a pcm_s16le $T/rec.wav
 set -l cache $HOME/.cache/dictate
 mkdir -p $cache/queue
-printf '{"wav":"%s","target_addr":"","target_title":"t","target_class":"c","keymap":"ru","lang":"ru"}' $T/rec.wav >$cache/queue/000001.job
+printf '{"wav":"%s","target_addr":"","target_title":"t","target_class":"c","keymap":"ru"}' $T/rec.wav >$cache/queue/000001.job
 timeout 60 $D --run-worker >/dev/null 2>&1
 set -l log $HOME/.local/state/dictate/dictate.log
 check "лог создан в ~/.local/state/dictate" test -s $log
@@ -142,7 +146,7 @@ set -gx STUB_WHISPER_FAIL 1
 set -gx DICTATE_WHISPER_RETRY_DELAY 0
 set -gx DICTATE_WHISPER_ATTEMPTS 1
 ffmpeg -loglevel error -f lavfi -i "sine=frequency=440:duration=2" -ar 16000 -ac 1 -c:a pcm_s16le $T/rec2.wav
-printf '{"wav":"%s","target_addr":"","target_title":"t","target_class":"c","keymap":"ru","lang":"ru"}' $T/rec2.wav >$cache/queue/000002.job
+printf '{"wav":"%s","target_addr":"","target_title":"t","target_class":"c","keymap":"ru"}' $T/rec2.wav >$cache/queue/000002.job
 timeout 60 $D --run-worker >/dev/null 2>&1
 check "сбой whisper: запись сохранена" test -e $T/rec2.wav
 check "сбой whisper: задание в failed/" test -e $cache/failed/000002.job
@@ -170,20 +174,6 @@ cp -r $QS/bad/ii $T/bad-before
 check "ii: якорь не найден — отказ" not python3 $repo/lib/qs-integrate.py ii install --dir $QS/bad
 check "ii: при отказе файлы не тронуты" diff -r $T/bad-before $QS/bad/ii
 
-echo "== OPUS-MT"
-set -l MT $T/mt
-$S conf MT_MODEL_DIR $MT >/dev/null
-check "mt: пустой каталог — модели нет" string match -q 'zle-en missing*' -- ($S mt status)
-set -l SRV $T/hf/luigi000/opus-mt-tc-big-zle-en-ct2-int8/resolve/987aa3c46cf871ea683bcc7a540e3053d372cb71
-mkdir -p $SRV
-for f in config.json shared_vocabulary.json source.spm target.spm model.bin
-    echo x >$SRV/$f
-end
-WD_MT_BASE_URL=file://$T/hf $S mt download zle-en >/dev/null 2>&1
-check "mt: загрузка zle-en" string match -q 'zle-en ok*' -- ($S mt status)
-check "mt: нет .part после загрузки" not test -e $MT/opus-tc-big/zle-en.part
-check "mt: en-zle по-прежнему нет" string match -q 'en-zle missing*' -- ($S mt status)
-
 echo "== модели whisper и ускоритель"
 set -l WM $T/wm
 $S conf MODEL_DIR $WM >/dev/null
@@ -207,30 +197,24 @@ check "accel: установка через WD_PKEXEC" env WD_PKEXEC=true $S acc
 
 echo "== автонастройка"
 check "plan: есть ускоритель и модель" string match -qr '^model ggml-' -- ($S plan)
-check "auto: неверный режим" not $S auto bogus
-check "auto cloud: без ключа OpenRouter — отказ" not $S auto cloud deepl
-check "auto cloud: неверный переводчик" not $S auto cloud yandex
+# Пустой кейринг и конфиг: у автонастройки нет ни одного ключа.
+set -l noor env STUB_SECRET_DIR=$T/nosec XDG_CONFIG_HOME=$T/conf-nokey
+check "auto: неверный режим" not $noor $S auto bogus
+check "auto cloud: без ключа OpenRouter — отказ" not $noor $S auto cloud
+check "auto cloud: старый лишний аргумент не мешает отказу" not $noor $S auto cloud deepl
 
-echo "== режим текста"
-check "режим: по умолчанию classic" test ($D --effective-mode "" "") = classic
-$D --set-mode emotional app "" telegram >/dev/null 2>&1
-check "режим: закреплён за приложением" test ($D --effective-mode 0xabc telegram) = emotional
-check "режим: чужое приложение — classic" test ($D --effective-mode 0xabc code) = classic
-$D --set-mode classic window 0xabc telegram >/dev/null 2>&1
-check "режим: окно важнее приложения" test ($D --effective-mode 0xabc telegram) = classic
-$D --set-mode auto window 0xabc telegram >/dev/null 2>&1
-check "режим: снятие с окна возвращает к приложению" test ($D --effective-mode 0xabc telegram) = emotional
-check "режим: неизвестный режим — отказ" not $D --set-mode loud app "" telegram
-check "режим: app без class — отказ" not $D --set-mode emotional app "" ""
-# Ключа Gemini в песочнице нет — режим эмоций обязан быстро сдаться, а не висеть.
-check "режим: без ключа Gemini эмоции не делаются" not $D --emotion "привет как дела" ru
+echo "== удалённые подкоманды не запускают запись"
+check "язык: --set-lang убран" string match -q '*removed*' -- ($D --set-lang en window "" "" 2>&1)
+check "стиль: --set-mode убран" string match -q '*removed*' -- ($D --set-mode emotional app "" telegram 2>&1)
+check "стиль: --emotion убран" string match -q '*removed*' -- ($D --emotion "привет" 2>&1)
+check "после удалённых подкоманд записи нет" not test -d $cache/recording.lock
 
 echo "== последний запуск"
 mkdir -p $HOME/.local/state/dictate
 printf '%s\n' \
     '2026-10-20 23:52:36 JOB 002048 start: lang=ru target=0x1 "kitty"' \
     '2026-10-20 23:52:37   cloud chunk 1/1 failed (http=402 curl=0 0.9s This request requires at least $0.50 in balance for audio) — local whisper' \
-    '2026-10-20 23:52:39 JOB 002048 TIMING: audio 68s | whisper 3.19s (21.3x realtime) | translate 0.01s | total 3.19s | stt local(cloud failed) | lang ru' \
+    '2026-10-20 23:52:39 JOB 002048 TIMING: audio 68s | whisper 3.19s (21.3x realtime) | total 3.19s | stt local(cloud failed)' \
     >$HOME/.local/state/dictate/dictate.log
 set -l lastout ($S last)
 check "last: где распознавали" string match -q '*stt*local(cloud failed)*' -- "$lastout"
@@ -238,6 +222,12 @@ check "last: причина отказа облака" string match -q '*http=40
 check "last: время распознавания" string match -q '*whisper*3.19*' -- "$lastout"
 check "last: понятная строка" string match -q '*Последний раз: на этом компьютере*' -- "$lastout"
 check "last: пустой журнал" string match -q '*empty*' -- ($S last --log $T/nolog)
+# Текущий формат журнала (без перевода и эмоций) разбирается так же.
+printf '%s\n' \
+    '2026-11-18 00:10:32 JOB 003763 TIMING: audio 10.9s | whisper 1.83s (6x realtime) | total 1.84s | stt cloud:openai/gpt-4o-transcribe' \
+    >$T/new.log
+set -l newout ($S last --log $T/new.log)
+check "last: текущий формат журнала" string match -q '*stt*cloud:openai/gpt-4o-transcribe*' -- "$newout"
 
 echo "== облачная модель выбирается сама"
 mkdir -p $HOME/.cache/whisper-dictate
@@ -269,14 +259,18 @@ for line in ($S whisper-models status)
 end
 mkdir -p $T/ggml
 touch $T/ggml/libggml-vulkan.so $T/ggml/libggml-cuda.so $T/ggml/libggml-hip.so
-env WD_GGML_DIR=$T/ggml WD_PKEXEC=true WD_HF_BASE_URL=file://$T/hf WD_MT_BASE_URL=file://$T/hf \
+env WD_GGML_DIR=$T/ggml WD_PKEXEC=true WD_HF_BASE_URL=file://$T/hf \
     $S auto local >$T/auto.out 2>&1
 check "auto local: отработал без ошибки" test $status -eq 0
 check "auto local: ускоритель записан" string match -q 'WHISPER_BACKEND=*' -- (cat $HOME/.config/whisper-dictate/dictate.conf)
 check "auto local: модель записана" string match -q 'MODEL=ggml-*' -- (cat $HOME/.config/whisper-dictate/dictate.conf)
 check "auto local: распознавание локально" string match -q 'local' -- ($S keys --get dictationStt)
-check "auto local: перевод локально" string match -q 'local' -- ($S keys --get dictationProvider)
-check "auto local: локальная модель для перевода" string match -q 'marian:opus-tc-big' -- ($S keys --get dictationLocalModel)
+check "auto local: снятый провайдер текста не пишется" test -z ($S keys --get dictationProvider)
+# Совместимость: старый вызов со вторым аргументом не падает.
+env WD_GGML_DIR=$T/ggml WD_PKEXEC=true WD_HF_BASE_URL=file://$T/hf \
+    $S auto local deepl >$T/auto-legacy.out 2>&1
+check "auto local: старый аргумент не мешает" test $status -eq 0
+check "auto local: про старый аргумент сказано" grep -q 'больше не нужен' $T/auto-legacy.out
 
 echo
 echo "итого: ok=$pass fail=$failn  (песочница $T)"

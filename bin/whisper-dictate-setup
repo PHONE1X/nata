@@ -11,13 +11,11 @@
 #                                  [--force] [--replace-legacy] [--dry-run]
 #   whisper-dictate-setup qs ii|standalone status|install|remove
 #   whisper-dictate-setup doctor [--fix] [--yes]    дубли в кейринге
-#   whisper-dictate-setup mt status|download zle-en|en-zle|engine
-#                                  модели OPUS-MT для локального перевода
 #   whisper-dictate-setup whisper-models status|download NAME   модели whisper и VAD
 #   whisper-dictate-setup accel status|install vulkan|hip|cuda   ускоритель whisper
 #   whisper-dictate-setup ollama status|install VARIANT|pull NAME
 #   whisper-dictate-setup gpu | plan | stt-models [--refresh]
-#   whisper-dictate-setup auto local | auto cloud deepl|gemini|local   автонастройка
+#   whisper-dictate-setup auto local | auto cloud   автонастройка распознавания
 #   whisper-dictate-setup last                    что было в последнем задании
 #
 # Секреты читаются только со stdin / скрытым вводом, в argv не передаются.
@@ -100,9 +98,6 @@ switch "$args[1]"
         exit $status
     case doctor
         wd_doctor $args[2..-1]
-        exit $status
-    case mt
-        wd_mt $args[2..-1]
         exit $status
     case auto
         wd_auto $args[2..-1]
