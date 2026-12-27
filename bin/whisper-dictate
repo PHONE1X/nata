@@ -1280,10 +1280,24 @@ function dictate_stt_config
     set -l stt "$DICTATE_STT"
     test -n "$stt"; or set stt (echo "$secret" | jq -r '.apiKeys.dictationStt // empty' 2>/dev/null)
     test -n "$stt"; or set stt $STT_DEFAULT
+    # 28.12.2026: локальный OpenAI-совместимый сервер на loopback (GigaAM/TinyASR)
+    # не требует ключа OpenRouter; модель/ключ ему не важны. Это позволяет
+    # однокнопочной настройке у новых людей работать без облачного ключа.
+    set -l model ""
+    if string match -q 'openrouter:*' -- "$stt"
+        set model (string replace 'openrouter:' '' -- "$stt")
+    end
+    if string match -qr '^http://(127\.0\.0\.1|localhost):[0-9]+' -- "$CLOUD_URL"
+        test -n "$model"; or set model local
+        set -l key (echo "$secret" | jq -r '.apiKeys.openrouter // empty' 2>/dev/null)
+        test -n "$key"; or set key local
+        printf '%s\t%s\n' "$model" "$key"
+        return 0
+    end
     string match -q 'openrouter:*' -- "$stt"; or return 1
-    set -l model (string replace 'openrouter:' '' -- "$stt")
+    test -n "$model"; or return 1
     set -l key (echo "$secret" | jq -r '.apiKeys.openrouter // empty' 2>/dev/null)
-    if test -z "$model"; or test -z "$key"
+    if test -z "$key"
         if dictate_local_enabled
             dictate_log "cloud STT ($stt) wanted, but no OpenRouter key — using local whisper"
         else

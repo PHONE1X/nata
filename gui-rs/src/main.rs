@@ -9,6 +9,7 @@ mod ui;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 fn last_message(raw: &str) -> String {
     let fields: BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once('\t')).collect();
@@ -41,6 +42,102 @@ fn last_message(raw: &str) -> String {
         parts.join("\n")
     }
 }
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+fn expand_home(value: &str) -> PathBuf {
+    if let Some(tail) = value.strip_prefix("~/") {
+        return home_dir().join(tail);
+    }
+    PathBuf::from(value)
+}
+
+fn polish_key_present() -> bool {
+    let p = expand_home(&config::get(
+        "POLISH_KEY_FILE",
+        "~/.config/opencode/keys/google-aistudio.key",
+    ));
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn key_slot_present(slot: &str) -> bool {
+    runtime::key_status()
+        .map(|s| s.contains(&format!("{slot}: сохранён")))
+        .unwrap_or(false)
+}
+
+fn gemini_key_present() -> bool {
+    polish_key_present() || key_slot_present("gemini")
+}
+
+fn local_whisper_ready() -> bool {
+    let model = config::get("MODEL", "ggml-large-v3-turbo.bin");
+    let dir = expand_home(&config::get("MODEL_DIR", "~/.local/share/whisper-dictate/models"));
+    let p = if Path::new(&model).is_absolute() {
+        PathBuf::from(model)
+    } else {
+        dir.join(model)
+    };
+    p.is_file()
+}
+
+/// Однокнопочная настройка: выбирает рабочий STT (локальный сервер → OpenRouter
+/// по ключу → локальный whisper) и чистку (Gemini по ключу → локальные правила).
+fn quick_setup(also_bind: bool) -> Result<String, String> {
+    let mut changes: Vec<(String, String)> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    if runtime::health(19002).is_ok() {
+        changes.push((
+            "CLOUD_URL".into(),
+            "http://127.0.0.1:19002/v1/audio/transcriptions".into(),
+        ));
+        lines.push("STT: TinyASR — локальный сервер :19002 (быстро, без облака)".into());
+    } else if runtime::health(19001).is_ok() {
+        changes.push((
+            "CLOUD_URL".into(),
+            "http://127.0.0.1:19001/v1/audio/transcriptions".into(),
+        ));
+        lines.push("STT: GigaAM v3 — локальный сервер :19001 (без облака)".into());
+    } else if key_slot_present("openrouter") {
+        changes.push((
+            "CLOUD_URL".into(),
+            "https://openrouter.ai/api/v1/audio/transcriptions".into(),
+        ));
+        changes.push((
+            "STT".into(),
+            "openrouter:openai/gpt-4o-mini-transcribe".into(),
+        ));
+        lines.push("STT: OpenRouter — openai/gpt-4o-mini-transcribe (облако, по ключу)".into());
+    } else if local_whisper_ready() {
+        changes.push(("STT".into(), "local".into()));
+        lines.push("STT: локальный whisper.cpp (модель найдена)".into());
+    } else {
+        lines.push("STT: не выбран — нет локального сервера и ключа OpenRouter. Добавь ключ на странице «API-ключи» и нажми ещё раз.".into());
+    }
+    if gemini_key_present() {
+        changes.push(("POLISH".into(), "on".into()));
+        lines.push("Чистка: Gemini (облако) — ключ Google найден".into());
+    } else {
+        changes.push(("POLISH".into(), "rules".into()));
+        lines.push("Чистка: локальные правила — без ключей и без сети (Gemini можно включить позже, добавив ключ Google)".into());
+    }
+    let saved = ui::save(changes)?;
+    lines.push(saved);
+    if also_bind {
+        match runtime::setup(&["bind", "apply", "--key", "SUPER + U"]) {
+            Ok(t) if t.trim().is_empty() => lines.push("Горячая клавиша SUPER+U: привязана (или уже была).".into()),
+            Ok(t) => lines.push(format!("Горячая клавиша SUPER+U: {t}")),
+            Err(e) => lines.push(format!("Горячая клавиша SUPER+U: не удалось — {e}")),
+        }
+    }
+    lines.push("Открой страницу заново, чтобы увидеть обновлённые значения.".into());
+    Ok(lines.join("\n"))
+}
+
 fn overview() -> gtk::Box {
     let p = ui::page(
         "Обзор",
@@ -59,6 +156,26 @@ fn overview() -> gtk::Box {
     ui::job(&b, &result, || {
         runtime::setup(&["last"]).map(|s| last_message(&s))
     });
+    let quick = ui::group(&p, "Быстрая настройка в один клик");
+    ui::note(&quick, "Выбирает рабочий вариант сама: локальный сервер TinyASR/GigaAM, если он запущен; иначе OpenRouter (нужен ключ); иначе локальный whisper. Чистка: Gemini при наличии ключа Google, иначе локальные правила без сети. Ключи и серверы не устанавливает.");
+    let bind_box = gtk::CheckButton::with_label("Также привязать горячую клавишу SUPER+U (Hyprland)");
+    quick.append(&bind_box);
+    let qout = ui::output(&quick);
+    let qbtn = ui::action(&quick, "Настроить всё автоматически");
+    let qbind = bind_box.clone();
+    qbtn.connect_clicked(move |b| {
+        let bind = qbind.is_active();
+        ui::job(b, &qout, move || quick_setup(bind));
+    });
+    for (url, label) in [
+        ("https://openrouter.ai/settings/keys", "Получить ключ OpenRouter ↗"),
+        ("https://aistudio.google.com/apikey", "Получить ключ Google AI Studio ↗"),
+    ] {
+        let l = gtk::LinkButton::with_label(url, label);
+        l.set_halign(gtk::Align::Start);
+        quick.append(&l);
+    }
+    ui::note(&quick, "Ключ OpenRouter нужен только если нет локального STT-сервера (облачное распознавание). Ключ Google AI Studio включает облачную чистку Gemini; без него работает локальная чистка правилами.");
     let g = ui::group(&p, "Автонастройка");
     ui::note(&g,"План только читает сведения о системе. Применение может скачать модели, изменить распознавание и запросить установку ускорителя. После применения заново откройте настройки, чтобы перечитать изменённые значения.");
     let out = ui::output(&g);
@@ -97,6 +214,14 @@ fn keys() -> gtk::Box {
         ("gemini", "Google AI Studio · Gemini"),
     ] {
         let g = ui::group(&page, title);
+        let (url, link_label) = if slot == "openrouter" {
+            ("https://openrouter.ai/settings/keys", "Получить ключ OpenRouter ↗")
+        } else {
+            ("https://aistudio.google.com/apikey", "Получить ключ Google AI Studio ↗")
+        };
+        let link = gtk::LinkButton::with_label(url, link_label);
+        link.set_halign(gtk::Align::Start);
+        g.append(&link);
         let e = gtk::PasswordEntry::new();
         e.set_show_peek_icon(false);
         e.set_placeholder_text(Some("Вставьте новый ключ"));

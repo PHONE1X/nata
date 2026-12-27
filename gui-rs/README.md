@@ -54,3 +54,7 @@ python3 install.py
 6. Проверьте статусы привязки и Quickshell, затем last и самопроверку. Для проверки собственно SUPER+U, скачивания модели, запуска юнита/диктовки нужно ваше явное ручное действие; это не headless-тесты проекта.
 
 [Совместимость gtk4 0.9 ↔ libadwaita 0.7.2 (манифест)](https://docs.rs/crate/libadwaita/0.7.2/source/Cargo.toml). Окно на GTK/libadwaita без веб-обёртки, сетевых шрифтов и CDN.
+
+## Быстрая настройка и ключи (28.12.2026)
+
+На «Обзоре» — кнопка «Настроить всё автоматически»: выбирает TinyASR/GigaAM, если локальный сервер отвечает, иначе OpenRouter или локальный whisper; чистку ставит Gemini при ключе Google, иначе локальные правила; по желанию привязывает SUPER+U. На страницах «API-ключи» и «Чистка текста» — кнопки-ссылки на получение ключей OpenRouter (openrouter.ai/settings/keys) и Google AI Studio (aistudio.google.com/apikey). Локальный loopback-сервер STT работает без ключа OpenRouter.

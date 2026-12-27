@@ -249,6 +249,12 @@ pub fn build() -> gtk::Box {
     let model = ui::entry(&settings, "Модель (POLISH_MODEL)", &model0);
     let timeout = ui::entry(&settings, "Таймаут, секунды (POLISH_TIMEOUT)", &timeout0);
     let key = ui::entry(&settings, "Путь к файлу ключа (POLISH_KEY_FILE)", &key0);
+    let get_key = gtk::LinkButton::with_label(
+        "https://aistudio.google.com/apikey",
+        "Получить ключ Google AI Studio ↗",
+    );
+    get_key.set_halign(gtk::Align::Start);
+    settings.append(&get_key);
     ui::note(&settings, "Здесь хранится только путь. Сам ключ не читается и не показывается этим окном. Не вставляйте секретный ключ в это поле. Команда whisper-dictate-setup key gemini сохраняет ключ в хранилище setup; это не создание файла POLISH_KEY_FILE. Для модуля, читающего указанный файл, обеспечьте его наличие и права доступа отдельно.");
     let check = ui::action(&settings, "Проверить наличие файла ключа");
     let check_status = ui::output(&settings);
