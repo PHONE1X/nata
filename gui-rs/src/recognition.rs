@@ -367,6 +367,11 @@ pub fn build() -> gtk::Box {
             ))
         });
     });
+    let install_group = ui::group(&page, "Локальный TinyASR с нуля");
+    ui::note(&install_group, "Скачает исходники TinyASR и русскую модель (~40 МБ), соберёт libtinyasr.so (нужен установленный Rust/cargo, git, ffmpeg) и запустит пользовательский сервис tinyasr-stt на :19002. Занимает 1–3 минуты, интернет нужен только для скачивания. Ключи не требуются.");
+    let install_out = ui::output(&install_group);
+    ui::setup_button(&install_group, &install_out, "Установить и запустить локальный TinyASR", &["tinyasr", "install"]);
+    ui::note(&install_group, "После установки выбери адрес TinyASR ниже (или нажми «Настроить всё автоматически» на Обзоре). Установка в ~/.local/share/whisper-dictate/tinyasr и юнит ~/.config/systemd/user/tinyasr-stt.service; удалить: whisper-dictate-setup tinyasr uninstall.");
     server(&page, "GigaAM v3", 19001, &url);
     server(&page, "TinyASR", 19002, &url);
     local_whisper(&page, &stt);

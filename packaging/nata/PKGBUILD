@@ -3,7 +3,7 @@
 # Для AUR заменить _src на tarball релиза (source=(...) + sha256sums).
 pkgname=nata
 pkgver=0.1.0
-pkgrel=6
+pkgrel=7
 pkgdesc='Nata: Russian voice dictation for Wayland (whisper.cpp, optional cloud STT, GTK setup, Quickshell widget)'
 arch=(any)
 url='https://github.com/PHONE1X/nata'
@@ -11,7 +11,9 @@ license=(MIT)
 depends=(fish jq python python-gobject gtk4 libsecret util-linux curl ffmpeg pipewire wl-clipboard libnotify ydotool whisper-cpp ggml-vulkan)
 makedepends=()
 optdepends=('fzf: terminal setup menu (whisper-dictate-setup --tui)'
-            'quickshell: standalone widget and Quickshell integration')
+            'quickshell: standalone widget and Quickshell integration'
+            'rust: сборка локального TinyASR (кнопка в GUI / whisper-dictate-setup tinyasr install)'
+            'git: загрузка исходников TinyASR')
 backup=(etc/whisper-dictate/dictate.conf)
 install=nata.install
 _src="$startdir/../.."

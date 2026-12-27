@@ -754,3 +754,14 @@ switch "$cmd"
         and echo "Ключ '$name' сохранён/обновлён."
 end
 end
+
+
+# 28.12.2026: локальный TinyASR ru одной командой/кнопкой (lib/tinyasr_install.py).
+function wd_tinyasr
+    set -l script $WD_LIBDIR/tinyasr_install.py
+    if not test -f $script
+        echo "tinyasr_install.py не найден: $script" >&2
+        return 1
+    end
+    python3 $script $argv
+end

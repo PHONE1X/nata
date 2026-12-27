@@ -139,3 +139,7 @@ MIT, см. [LICENSE](LICENSE).
 ## Локальные правила и обучение через Gemini (28.12.2026)
 
 `POLISH` = `on` (Gemini) | `off` (без чистки) | `rules` (локальные правила, `lib/polish-rules.py`, файлы `~/.config/whisper-dictate/polish-rules.tsv` и `polish-rules-auto.tsv`). При `POLISH_LEARN=on` и `POLISH=on` пары «сырой → Gemini» копятся в `~/.local/state/dictate/polish-pairs.jsonl`, `lib/polish-learn.py` раз в `POLISH_LEARN_EVERY` пар просит Gemini выделить короткие замены, пишет проверенные в `polish-rules-auto.tsv`; при `POLISH_AUTO_SWITCH=on` и `POLISH_LEARN_TARGET` правилах `POLISH` сам становится `rules`. Ручной запуск: `whisper-dictate --learn-rules`. GUI: `gui-rs` (Rust/GTK4/libadwaita, `~/.local/bin/whisper-dictate-gui`).
+
+## Локальный TinyASR v repozitorii (28.12.2026)
+
+`lib/tinyasr_install.py` + `lib/tinyasr_stt.py`: `whisper-dictate-setup tinyasr install` скачивает закреплённый исходник dkaraush/tinyasr (~3 МБ sparse), собирает `libtinyasr.so`, качает русскую модель en-ru-uk + VAD + tinypar (~40 МБ) в `~/.local/share/whisper-dictate/tinyasr` и ставит/запускает user-юнит `tinyasr-stt.service` на :19002. В Rust GUI: кнопка «Установить локальный TinyASR и настроить всё (1 клик)» на Обзоре и установка на странице Распознавание. Удаление: `whisper-dictate-setup tinyasr uninstall`.

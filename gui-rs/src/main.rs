@@ -163,9 +163,24 @@ fn overview() -> gtk::Box {
     let qout = ui::output(&quick);
     let qbtn = ui::action(&quick, "Настроить всё автоматически");
     let qbind = bind_box.clone();
+    let qout_a = qout.clone();
     qbtn.connect_clicked(move |b| {
         let bind = qbind.is_active();
-        ui::job(b, &qout, move || quick_setup(bind));
+        let out_label = qout_a.clone();
+        ui::job(b, &out_label, move || quick_setup(bind));
+    });
+    let inst = ui::action(&quick, "Установить локальный TinyASR и настроить всё (1 клик)");
+    let ibind = bind_box.clone();
+    let qout_b = qout.clone();
+    inst.connect_clicked(move |b| {
+        let bind = ibind.is_active();
+        let out_label = qout_b.clone();
+        ui::job(b, &out_label, move || {
+            let mut msg = runtime::setup(&["tinyasr", "install"])?;
+            msg.push('\n');
+            msg.push_str(&quick_setup(bind)?);
+            Ok(msg)
+        });
     });
     for (url, label) in [
         ("https://openrouter.ai/settings/keys", "Получить ключ OpenRouter ↗"),

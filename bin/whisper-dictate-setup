@@ -17,6 +17,7 @@
 #   whisper-dictate-setup gpu | plan | stt-models [--refresh]
 #   whisper-dictate-setup auto local | auto cloud   автонастройка распознавания
 #   whisper-dictate-setup last                    что было в последнем задании
+#   whisper-dictate-setup tinyasr [install|status|uninstall]  локальный TinyASR ru (:19002)
 #
 # Секреты читаются только со stdin / скрытым вводом, в argv не передаются.
 
@@ -104,6 +105,9 @@ switch "$args[1]"
         exit $status
     case last
         wd_last $args[2..-1]
+        exit $status
+    case tinyasr
+        wd_tinyasr $args[2..-1]
         exit $status
     case gpu plan accel ollama stt-models
         wd_engines $args
