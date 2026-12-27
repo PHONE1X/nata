@@ -135,3 +135,7 @@ docs/       скриншоты
 ## Лицензия
 
 MIT, см. [LICENSE](LICENSE).
+
+## Локальные правила и обучение через Gemini (28.12.2026)
+
+`POLISH` = `on` (Gemini) | `off` (без чистки) | `rules` (локальные правила, `lib/polish-rules.py`, файлы `~/.config/whisper-dictate/polish-rules.tsv` и `polish-rules-auto.tsv`). При `POLISH_LEARN=on` и `POLISH=on` пары «сырой → Gemini» копятся в `~/.local/state/dictate/polish-pairs.jsonl`, `lib/polish-learn.py` раз в `POLISH_LEARN_EVERY` пар просит Gemini выделить короткие замены, пишет проверенные в `polish-rules-auto.tsv`; при `POLISH_AUTO_SWITCH=on` и `POLISH_LEARN_TARGET` правилах `POLISH` сам становится `rules`. Ручной запуск: `whisper-dictate --learn-rules`. GUI: `gui-rs` (Rust/GTK4/libadwaita, `~/.local/bin/whisper-dictate-gui`).

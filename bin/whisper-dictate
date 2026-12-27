@@ -1,7 +1,8 @@
 #!/usr/bin/env fish
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Голосовая диктовка: запись → whisper.cpp → (опционально) эмоции → вставка.
+# Голосовая диктовка: запись → распознавание (облако OpenRouter; whisper.cpp —
+# по желанию, LOCAL_STT) → вставка.
 #
 # Скрипт — переключатель: первый запуск начинает запись, второй останавливает
 # её и ставит задание в очередь на распознавание. Висит на SUPER+U и на кнопке
@@ -86,6 +87,9 @@
 #                        записать в лог, что было бы вставлено.
 #   DICTATE_STT=local  — распознавать только локальным whisper, не трогая
 #                        облако (или DICTATE_STT=openrouter:<модель>).
+#   DICTATE_LOCAL_STT=off — (то же: LOCAL_STT=off в dictate.conf) локальный
+#                        whisper не запускается вообще: сбой облака сразу даёт
+#                        уведомление с причиной, а не минуту прогона на GPU.
 #   DICTATE_NO_MOD_WAIT=1 — не ждать отпускания модификаторов перед вставкой
 #                        (пункт 5 выше). Аварийный выключатель на случай, если
 #                        какое-то устройство залипло и вставка перестала
@@ -155,11 +159,27 @@ set -g WHISPER_ENV
 set -g WHISPER_FLAGS
 set -l no_vk VK_DRIVER_FILES=/nonexistent.json VK_ICD_FILENAMES=/nonexistent.json
 set -l no_hip HIP_VISIBLE_DEVICES=-1 ROCR_VISIBLE_DEVICES=-1
+# ggml ищет бэкенды рядом с libggml.so (/usr/lib), а пакет ggml-vulkan кладёт
+# libggml-vulkan.so в /usr/lib/ggml. Без GGML_BACKEND_PATH Vulkan не грузился
+# молча, whisper считал на CPU: 39 с речи — 31 с вместо 3 с (18.11.2026).
+# Переопределяется в dictate.conf: GGML_VULKAN_LIB=/путь/к/libggml-vulkan.so
+set -g GGML_VK_LIB (wd_conf GGML_VULKAN_LIB '')
+if test -z "$GGML_VK_LIB"
+    for p in /usr/lib/ggml/libggml-vulkan.so /usr/local/lib/ggml/libggml-vulkan.so
+        if test -f $p
+            set GGML_VK_LIB $p
+            break
+        end
+    end
+end
 switch (wd_conf WHISPER_BACKEND auto)
     case cpu
         set WHISPER_FLAGS -ng
-    case vulkan
+    case vulkan auto
         set WHISPER_ENV $no_hip CUDA_VISIBLE_DEVICES=-1
+        if test -n "$GGML_VK_LIB"
+            set -a WHISPER_ENV GGML_BACKEND_PATH=$GGML_VK_LIB
+        end
     case hip
         set WHISPER_ENV $no_vk CUDA_VISIBLE_DEVICES=-1
     case cuda
@@ -192,6 +212,16 @@ set -g CLOUD_CHUNK_SECONDS (wd_conf CLOUD_CHUNK_SECONDS 15)
 # один входной тракт на всю систему, и переключение пресета в момент диктовки
 # меняло бы звук в Discord/игре. Поэтому whisper-профиль живёт здесь.
 set -g WHISPER_FILTER (wd_conf WHISPER_FILTER "highpass=f=100,afftdn=nf=-25,dynaudnorm=f=200:g=12:p=0.9:m=20:s=8,alimiter=limit=0.95,apad=pad_dur=0.6")
+# 20.12.2026: тихий/дальний голос (0.5–0.75 м от микрофона). Перед отправкой
+# куска в STT смотрим среднюю громкость: если она ниже STT_QUIET_MEAN, речь
+# тихая — поднимаем уровень до STT_QUIET_TARGET по оценке пика речи (mean+18),
+# но не больше STT_QUIET_MAX_GAIN дБ. Только highpass 80 + усиление + лимитер,
+# без шумодава и speechnorm: на A/B-записях, ослабленных на 22–30 дБ, это
+# сократило ошибки GigaAM (31%→24% WER на самом шумном срезе), а громкие
+# записи не трогаются вовсе (шумодав на тихой речи съедал согласные).
+set -g STT_QUIET_MEAN (wd_conf STT_QUIET_MEAN -34)
+set -g STT_QUIET_TARGET (wd_conf STT_QUIET_TARGET -3)
+set -g STT_QUIET_MAX_GAIN (wd_conf STT_QUIET_MAX_GAIN 30)
 # Резервный захват СЫРОГО микрофона параллельно с основным (auto = первый
 # настоящий ALSA-вход, не виртуальный easyeffects_source). Нужен потому, что
 # EasyEffects изредка замолкает цифровой тишиной, и без второй дорожки такая
@@ -235,7 +265,66 @@ set -g DICTATE_PROMPT_DEFAULT (wd_conf PROMPT "Говорю про Hyprland, Qui
 # (проверено: 28 с из трёх фраз -> распознана одна), и потеря никак не
 # видна вызывающему. mini-transcribe длинное аудио проходит целиком и
 # вдвое дешевле; whisper-1 тоже не обрезает, но грязнее на русском.
-set -g STT_DEFAULT openrouter:openai/gpt-4o-mini-transcribe
+set -g STT_DEFAULT openrouter:assemblyai/universal-3-6-pro
+
+# Локальный whisper.cpp как запасной путь: откат при сбое облака и перепроверка
+# подозрительно короткого ответа. LOCAL_STT=off в dictate.conf выключает его
+# целиком: сбой облака — это сразу уведомление с причиной и сохранённая запись
+# ($FAILED_DIR, повтор --retry-failed), а не 25-45 секунд прогона на видеокарте
+# (холодный старт модели, игра на GPU) за каждым 403 от OpenRouter. 22.11.2026.
+set -g LOCAL_STT (wd_conf LOCAL_STT on)
+function dictate_local_enabled
+    not contains -- (string lower -- "$LOCAL_STT") off 0 no false
+end
+# Сколько секунд отдано на повторы ответа облака, который не 200; потом —
+# сдаёмся. Повторяется только то, что может пройти: 402 «in-flight», 429, 5xx,
+# обрыв/таймаут. 400/401/404/422 — сразу ошибка; 403 — один мгновенный повтор.
+set -g CLOUD_RETRY_BUDGET (wd_conf CLOUD_RETRY_BUDGET 8)
+# Адрес распознавания; менять только для тестов (заглушка на localhost).
+set -g CLOUD_URL (wd_conf CLOUD_URL https://openrouter.ai/api/v1/audio/transcriptions)
+# Потолок ожидания ответа облака: минимум секунд и добавка за секунду записи.
+# Для медленных бэкендов (пакетный Speechmatics) поднимать в dictate.conf.
+set -g CLOUD_MIN_TIMEOUT (wd_conf CLOUD_MIN_TIMEOUT 5)
+set -g CLOUD_TIMEOUT_PER_SEC (wd_conf CLOUD_TIMEOUT_PER_SEC 0.15)
+# 24.12.2026: локальный STT (GigaAM :19001) обрабатывает куски по очереди.
+# На 20-минутной записи 20 curl уходили в фон разом, последние ждали своей
+# очереди ~44-49 с и падали по таймауту 40 с (curl=28), хотя сервер их потом
+# всё равно распознавал. На каждый ждущий в очереди кусок добавляем запас.
+set -g CLOUD_QUEUE_SEC_PER_CHUNK (wd_conf CLOUD_QUEUE_SEC_PER_CHUNK 5)
+# Резерв Groq отдаёт 10 запросов/мин: при 20 кусках разом половина ловит 429.
+# Для него куски запускаются с паузой (60.5/10 ≈ 6.05 с), а не вразбежку 0.3 с.
+set -g STT_FALLBACK_GAP (wd_conf STT_FALLBACK_GAP 6.1)
+
+# Резерв облака (28.11.2026). Если OpenRouter не ответил — нет кредитов, 403 с
+# российского IP, сбой сервиса — куски уходят одним повтором в Groq: тот же
+# OpenAI-совместимый /audio/transcriptions, ключ бесплатного тарифа.
+# Пусто в STT_FALLBACK — резерва нет.
+set -g STT_FALLBACK (wd_conf STT_FALLBACK "groq:whisper-large-v3-turbo")
+set -g STT_FALLBACK_URL (wd_conf STT_FALLBACK_URL https://api.groq.com/openai/v1/audio/transcriptions)
+
+# 20.12.2026: лёгкая чистка расшифровки перед вставкой — пунктуация, регистр,
+# слова-паразиты, повторы, очевидные ошибки распознавания и грамматики.
+# Смысл, факты, имена, числа и разговорный стиль сохраняются; модель не
+# отвечает на реплики, а только редактирует их. OpenAI-совместимый chat
+# endpoint (по умолчанию Gemini через ключ из ~/.config/opencode/keys).
+# Любой сбой (нет ключа, таймаут, пустой/подозрительный ответ) — вставляется
+# исходный текст без чистки, диктовка не теряется. POLISH=off — выключить.
+set -g POLISH (wd_conf POLISH on)
+set -g POLISH_URL (wd_conf POLISH_URL https://generativelanguage.googleapis.com/v1beta/openai/chat/completions)
+set -g POLISH_MODEL (wd_conf POLISH_MODEL gemini-3.1-flash-lite)
+set -g POLISH_KEY_FILE (wd_conf POLISH_KEY_FILE $HOME/.config/opencode/keys/google-aistudio.key)
+set -g POLISH_TIMEOUT (wd_conf POLISH_TIMEOUT 4)
+# 28.12.2026: POLISH=rules — локальная чистка правилами (lib/polish-rules.py).
+set -g POLISH_RULES_FILE (wd_conf POLISH_RULES_FILE $WD_USER_DIR/polish-rules.tsv)
+set -g POLISH_RULES_AUTO_FILE (wd_conf POLISH_RULES_AUTO_FILE $WD_USER_DIR/polish-rules-auto.tsv)
+# 28.12.2026: обучение правил через Gemini: пары сырой→чистый копятся локально,
+# раз в POLISH_LEARN_EVERY пар Gemini предлагает короткие замены; после
+# POLISH_LEARN_TARGET правил и POLISH_AUTO_SWITCH=on — автопереход на POLISH=rules.
+set -g POLISH_LEARN (wd_conf POLISH_LEARN off)
+set -g POLISH_LEARN_EVERY (wd_conf POLISH_LEARN_EVERY 6)
+set -g POLISH_LEARN_TARGET (wd_conf POLISH_LEARN_TARGET 15)
+set -g POLISH_AUTO_SWITCH (wd_conf POLISH_AUTO_SWITCH off)
+set -g POLISH_PROMPT_FILE $WD_USER_DIR/polish-prompt.txt
 
 # Whisper на тишине и шуме дописывает фразы из субтитров YouTube, на которых
 # обучался: "Продолжение следует...", "Субтитры сделал DimaTorzok" и т.п. Это
@@ -413,6 +502,174 @@ function dictate_prompt
     else
         printf '%s' "$DICTATE_PROMPT_DEFAULT"
     end
+end
+
+# Средняя громкость файла в дБ (mean_volume из volumedetect). Вместе с
+# dictate_peak_db нужна, чтобы отличить тихую/дальнюю речь от нормальной.
+function dictate_mean_db --argument-names file
+    test -s "$file"; or return 1
+    ffmpeg -hide_banner -nostdin -i "$file" -af volumedetect -f null - 2>&1 \
+        | string match -rg 'mean_volume:\s*(-?[0-9.]+) dB' | tail -1
+end
+
+function dictate_polish_prompt
+    # Инструкция корректору. Переопределяется файлом
+    # ~/.config/whisper-dictate/polish-prompt.txt (тот же каталог WD_USER_DIR,
+    # что и prompt.txt).
+    set -l base 'Ты — корректор расшифровки голосовой диктовки на русском языке. Ты НЕ отвечаешь на содержание реплик и вопросов, а только редактируешь сам текст.'
+    set -l rules 'Задача: сделать текст читаемым, сохранив смысл и все факты.' \
+        'Можно: расставить знаки препинания и заглавные буквы; убрать слова-паразиты (ну, вот, ээ, а-а, короче, как бы), повторы и оговорки; поправить очевидную грамматику и согласование; исправить явные ошибки распознавания, включая технические термины из словаря ниже.' \
+        'Нельзя: пересказывать, сокращать суть, менять смысл, добавлять новые факты или догадки, заменять слова синонимами, менять имена, названия, числа и ссылки, ломать разговорный стиль автора. Если слово непонятно или похоже на ошибку распознавания, не додумывай — оставь как есть.' \
+        'Верни ТОЛЬКО исправленный текст: без пояснений, без кавычек, без Markdown.'
+    if test -s $POLISH_PROMPT_FILE
+        set base (cat $POLISH_PROMPT_FILE | string collect)
+    end
+    printf '%s %s Словарь терминов и имён: %s' "$base" (string join ' ' $rules) (dictate_prompt)
+end
+
+function dictate_polish_key
+    set -l key "$POLISH_API_KEY"
+    if test -z "$key"
+        set -l kf (string replace -r '^~' $HOME -- "$POLISH_KEY_FILE")
+        if test -r "$kf"
+            set key (cat "$kf" | string trim | string collect)
+        end
+    end
+    if test -z "$key"
+        # Ключ из кейринга — только под тот провайдер, на который смотрит URL.
+        set -l secret (dictate_secrets | string collect)
+        if string match -q '*generativelanguage.googleapis.com*' -- "$POLISH_URL"
+            set key (echo "$secret" | jq -r '.apiKeys.google // .apiKeys.polish // empty' 2>/dev/null | string trim | string collect)
+        else if string match -q '*openrouter.ai*' -- "$POLISH_URL"
+            set key (echo "$secret" | jq -r '.apiKeys.openrouter // empty' 2>/dev/null | string trim | string collect)
+        else if string match -q '*api.groq.com*' -- "$POLISH_URL"
+            set key (echo "$secret" | jq -r '.apiKeys.groq // empty' 2>/dev/null | string trim | string collect)
+        end
+    end
+    printf '%s' "$key"
+end
+
+# Чистит текст и кладёт результат в глобальную $DICTATE_POLISHED. При любой
+# ошибке там остаётся исходный текст: диктовка важнее красоты.
+function dictate_polish_text --argument-names seq text
+    set -g DICTATE_POLISHED "$text"
+    # 28.12.2026: локальная чистка правилами (без сети/LLM) — POLISH=rules.
+    if test "$POLISH" = rules
+        set -l t0 (date +%s.%N)
+        set -l rulesf (string replace -r '^~' $HOME -- "$POLISH_RULES_FILE")
+        set -l rulesaf (string replace -r '^~' $HOME -- "$POLISH_RULES_AUTO_FILE")
+        set -l out (printf '%s' "$text" | env POLISH_RULES_FILE=$rulesf POLISH_RULES_AUTO_FILE=$rulesaf python3 $WD_LIBDIR/polish-rules.py 2>/dev/null | string collect)
+        set -l t1 (date +%s.%N)
+        set -l dt (math -s2 "$t1 - $t0")
+        if test -n "$out"
+            set -g DICTATE_POLISHED (string trim -- "$out" | string collect)
+            set -l L (string length -- "$text")
+            set -l P (string length -- "$DICTATE_POLISHED")
+            dictate_log "POLISH $seq: локальные правила, $L→$P символов за $dt s"
+        else
+            dictate_log "POLISH $seq: локальные правила не сработали — исходный текст"
+        end
+        return 0
+    end
+    if not test "$POLISH" = on
+        return 0
+    end
+    # Короткие реплики («да», «не сейчас», «угу») и команды/ссылки/пути не
+    # отправляем корректору: там риск изменить смысл или литерал важнее
+    # запятых. Порог: меньше 5 слов или 40 символов.
+    set -l nwords (count (string match -ra '\S+' -- "$text"))
+    if test $nwords -lt 5; or test (string length -- "$text") -lt 40
+        dictate_log "POLISH $seq: короткая реплика — вставляю без чистки"
+        return 0
+    end
+    if string match -qr 'https?://|www\.|```|`|(^|[[:space:]])(?:~/|\./|/)[A-Za-z0-9_.-]+|(^|[[:space:]])[A-Za-z]:\\[A-Za-z0-9_.-]+|(^|[[:space:]])--?[A-Za-z]' -- "$text"
+        dictate_log "POLISH $seq: похоже на команду/ссылку/путь — вставляю без чистки"
+        return 0
+    end
+    set -l key (dictate_polish_key)
+    if test -z "$key"
+        dictate_log "POLISH $seq: нет ключа ($POLISH_KEY_FILE) — вставляю без чистки"
+        return 0
+    end
+    set -l sys (dictate_polish_prompt)
+    # 24.12.2026: длинная расшифровка (20 мин ≈ 11 тыс. символов) не влезала
+    # в 4 с и 4096 токенов — чистка обрывалась, и вставлялся сырой текст.
+    # Для длинных текстов поднимаем и потолок токенов, и таймаут.
+    set -l L (string length -- "$text")
+    set -l ptmo $POLISH_TIMEOUT
+    set -l maxtok 4096
+    if test $L -gt 2000
+        set ptmo (math "round($POLISH_TIMEOUT + $L / 400)")
+        set maxtok (math "min(16384, round($L / 1.5))")
+    end
+    set -l body (jq -n -c --arg model "$POLISH_MODEL" --arg sys "$sys" --arg user "$text" \
+        --argjson mt $maxtok \
+        '{model:$model,messages:[{role:"system",content:$sys},{role:"user",content:$user}],temperature:0,max_tokens:$mt}')
+    set -l tmp $DICT_DIR/polish-$seq.json
+    set -l t0 (date +%s.%N)
+    set -l code (curl -s --max-time $ptmo -o $tmp -w '%{http_code}' \
+        -H "Authorization: Bearer $key" -H "Content-Type: application/json" \
+        -d "$body" "$POLISH_URL" 2>/dev/null | string collect)
+    set -l t1 (date +%s.%N)
+    set -l dt (math -s2 "$t1 - $t0")
+    if test "$code" != 200
+        set -l err (jq -r 'if (.error|type)=="object" then (.error.message // "") elif (.error|type)=="string" then .error else (.message // "") end' $tmp 2>/dev/null | string sub -l 160)
+        rm -f $tmp
+        dictate_log "POLISH $seq: HTTP $code ($err) за $dt s — вставляю исходный текст"
+        return 0
+    end
+    set -l finish (jq -r '.choices[0].finish_reason // empty' $tmp 2>/dev/null | string collect)
+    set -l out (jq -r 'if (.choices[0].message.content|type)=="string" then .choices[0].message.content else empty end' $tmp 2>/dev/null | string collect)
+    rm -f $tmp
+    set out (string trim -- "$out" | string replace -r '^```[A-Za-z]*\n' '' | string replace -r '\n```$' '' | string trim -- | string collect)
+    set -l P (string length -- "$out")
+    if test "$P" -eq 0
+        dictate_log "POLISH $seq: пустой ответ за $dt s — вставляю исходный текст"
+        return 0
+    end
+    if test "$finish" != stop
+        dictate_log "POLISH $seq: ответ оборван (finish_reason=$finish) за $dt s — вставляю исходный текст"
+        return 0
+    end
+    # Страховка от пересказа/обрезки: длина не должна измениться больше чем
+    # в полтора раза ни в одну сторону.
+    if test (math "round($P * 100.0 / $L)") -lt 50; or test (math "round($P * 100.0 / $L)") -gt 160
+        dictate_log "POLISH $seq: подозрительная длина $P против $L за $dt s — вставляю исходный текст"
+        return 0
+    end
+    # Числа/версии не должны меняться даже местами («2 и 3» ≠ «3 и 2»).
+    set -l nums_in (string match -ra '[0-9]+(?:[.,][0-9]+)*' -- "$text" | string join ',')
+    set -l nums_out (string match -ra '[0-9]+(?:[.,][0-9]+)*' -- "$out" | string join ',')
+    if test "$nums_in" != "$nums_out"
+        dictate_log "POLISH $seq: числа изменились ($nums_in → $nums_out) — вставляю исходный текст"
+        return 0
+    end
+    set -g DICTATE_POLISHED "$out"
+    dictate_log "POLISH $seq: $L→$P символов за $dt s ($POLISH_MODEL)"
+    if test "$POLISH_LEARN" = on
+        dictate_polish_learn "$text" "$out"
+        dictate_log "POLISH $seq: пара сырой→Gemini сохранена для обучения правил"
+    end
+    return 0
+end
+
+# Записывает пару (сырой текст, чистый Gemini) и в фоне запускает сбор правил:
+# сам скрипт выходит сразу, пока пар меньше POLISH_LEARN_EVERY.
+function dictate_polish_learn --argument-names raw polished
+    set -l pairs_file $HOME/.local/state/dictate/polish-pairs.jsonl
+    mkdir -p (dirname $pairs_file)
+    set -l line (jq -cn --arg raw "$raw" --arg polished "$polished" '{raw:$raw,polished:$polished,ts:(now|floor)}' 2>/dev/null)
+    test -n "$line"; or return 0
+    printf '%s\n' "$line" >> $pairs_file
+    chmod 600 $pairs_file 2>/dev/null
+    set -l rulesf (string replace -r '^~' $HOME -- "$POLISH_RULES_FILE")
+    set -l rulesaf (string replace -r '^~' $HOME -- "$POLISH_RULES_AUTO_FILE")
+    set -l keyf (string replace -r '^~' $HOME -- "$POLISH_KEY_FILE")
+    env POLISH_RULES_FILE=$rulesf POLISH_RULES_AUTO_FILE=$rulesaf POLISH_KEY_FILE=$keyf \
+        POLISH_MODEL=$POLISH_MODEL POLISH_URL=$POLISH_URL \
+        POLISH_LEARN_EVERY=$POLISH_LEARN_EVERY POLISH_LEARN_TARGET=$POLISH_LEARN_TARGET \
+        POLISH_AUTO_SWITCH=$POLISH_AUTO_SWITCH DICTATE_USER_CONF=$WD_USER_CONF \
+        python3 $WD_LIBDIR/polish-learn.py >/dev/null 2>&1 &
 end
 
 
@@ -667,6 +924,15 @@ function dictate_paste --argument-names target_addr
     # механизм, а не запасной: дело не в надёжности вставки (wtype вставляет
     # нормально), а в том, чтобы не портить память раскладок.
     if type -q ydotool
+        # У виртуального устройства ydotoold своя группа раскладки (по умолчанию
+        # us), а Hyprland отдаёт клиенту группу последнего нажавшего устройства:
+        # Ctrl+V с него переключал реальную раскладку на английскую, хотя main-
+        # клавиатура и значок в quickshell оставались на русском. Выравниваем.
+        # «main» в Hyprland = последняя нажатая клавиатура, после ydotool это он сам,
+        # поэтому берём раскладку физической клавиатуры (любой не-ydotool с Russian).
+        set -l main_idx (hyprctl devices -j | python3 -c "import json,sys; print(1 if any(k['active_keymap'].startswith('Russian') for k in json.load(sys.stdin)['keyboards'] if 'ydotool' not in k['name']) else 0)" 2>/dev/null)
+        test -n "$main_idx"; or set main_idx 0
+        hyprctl switchxkblayout ydotoold-virtual-device $main_idx >/dev/null 2>&1
         set -l yd_out (ydotool key --key-delay 0 29:1 47:1 47:0 29:0 2>&1)
         set -l yd_status $status
         dictate_log "ydotool key ctrl+v exit=$yd_status out=$yd_out"
@@ -1008,8 +1274,8 @@ end
 
 function dictate_stt_config
     # Печатает "<модель>\t<ключ OpenRouter>", если распознавать в облаке, и
-    # ничего — если локально. DICTATE_STT в окружении перебивает кейринг
-    # (для отладки: DICTATE_STT=local).
+    # ничего — если локально (или облако не настроено). DICTATE_STT в
+    # окружении перебивает кейринг (для отладки: DICTATE_STT=local).
     set -l secret (dictate_secrets | string collect)
     set -l stt "$DICTATE_STT"
     test -n "$stt"; or set stt (echo "$secret" | jq -r '.apiKeys.dictationStt // empty' 2>/dev/null)
@@ -1018,19 +1284,136 @@ function dictate_stt_config
     set -l model (string replace 'openrouter:' '' -- "$stt")
     set -l key (echo "$secret" | jq -r '.apiKeys.openrouter // empty' 2>/dev/null)
     if test -z "$model"; or test -z "$key"
-        dictate_log "cloud STT ($stt) wanted, but no OpenRouter key — using local whisper"
+        if dictate_local_enabled
+            dictate_log "cloud STT ($stt) wanted, but no OpenRouter key — using local whisper"
+        else
+            dictate_log "cloud STT ($stt) wanted, but no OpenRouter key"
+        end
         return 1
     end
     printf '%s\t%s\n' "$model" "$key"
 end
 
+function dictate_stt_fallback_config
+    # Печатает "<модель>\t<ключ>", если задан резервный провайдер (Groq) и
+    # для него есть ключ. Пусто — резерва нет.
+    set -l fb $STT_FALLBACK
+    string match -q 'groq:*' -- "$fb"; or return 1
+    set -l model (string replace 'groq:' '' -- "$fb")
+    test -n "$model"; or return 1
+    set -l key "$GROQ_API_KEY"
+    if test -z "$key"
+        set -l secret (dictate_secrets | string collect)
+        set key (echo "$secret" | jq -r '.apiKeys.groq // empty' 2>/dev/null)
+    end
+    if test -z "$key"
+        set -l file $HOME/.config/opencode/keys/groq.key
+        test -f $file; and set key (cat $file | string trim)
+    end
+    test -n "$key"; or return 1
+    printf '%s\t%s\n' "$model" "$key"
+end
+
+function dictate_cloud_args --argument-names out model key prompt up tmo
+    # Аргументы curl для одного запроса к OpenRouter /audio/transcriptions
+    # (OpenAI-совместимый multipart) — списком в $DICTATE_CURL_ARGS: curl
+    # запускается и в фон (куски идут параллельно), и синхронно (повтор), а
+    # сама функция в фон не уходит — fish в неинтерактивном режиме выполняет
+    # её синхронно.
+    set -g DICTATE_CURL_ARGS -s --connect-timeout 4 --max-time $tmo -o $out \
+        -w '%{http_code} curl=%{exitcode} %{time_total}s' \
+        $CLOUD_URL \
+        -H "Authorization: Bearer $key" \
+        -F "model=$model" -F language=ru \
+        --form-string "prompt=$prompt" \
+        -F "file=@$up"
+end
+
+function dictate_cloud_judge --argument-names attempt code_line json elapsed tmo
+    # Облако ответило не 200: повторять или сдаваться. 22.11.2026: раньше всё,
+    # кроме 400/401, повторялось до 5 раз с паузами 2+4+6+8 с — на 403 («Access
+    # denied by security policy»: запрос ушёл с российского IP мимо прокси) это
+    # 20 с впустую, а дальше ещё локальный whisper. Теперь неисправимое
+    # отсекается сразу, а повторы укладываются в $CLOUD_RETRY_BUDGET секунд.
+    # Код 0 — повторить через $DICTATE_RETRY_WAIT с; код 1 — сдаёмся, причина
+    # (для уведомления) в $DICTATE_FAIL_REASON.
+    set -g DICTATE_RETRY_WAIT 0
+    set -g DICTATE_FAIL_REASON ""
+    set -l code (string split -f1 ' ' -- "$code_line")
+    test -n "$code"; or set code 000
+    set -l cexit (string match -r 'curl=([0-9]+)' -- "$code_line")[2]
+    # Тело ошибки: у OpenRouter .error.message, у Cloudflare .error — строка.
+    set -l msg (jq -r 'if (.error|type)=="object" then (.error.message // "") elif (.error|type)=="string" then .error else (.message // "") end' $json 2>/dev/null | string sub -l 160 | string collect)
+    set -l more true
+    if test (math "round($elapsed * 10)") -ge (math "round($CLOUD_RETRY_BUDGET * 10)")
+        set more false
+    end
+    switch "$code"
+        case 200
+            set -g DICTATE_FAIL_REASON "OpenRouter вернул ответ без текста"
+        case 400 404 405 413 415 422
+            set -g DICTATE_FAIL_REASON "OpenRouter $code: запрос отклонён — $msg"
+        case 401
+            set -g DICTATE_FAIL_REASON "OpenRouter 401: ключ не принят"
+        case 402
+            # «…given your current in-flight requests» проходит сама через
+            # пару секунд; настоящее «кончились кредиты» — нет.
+            if test "$more" = true; and test $attempt -lt 3; and string match -qri 'in-flight|in flight|settle' -- "$msg"
+                set -g DICTATE_RETRY_WAIT (math "$attempt * 1.5")
+                return 0
+            end
+            set -g DICTATE_FAIL_REASON "OpenRouter 402: не хватает кредитов — $msg"
+        case 403
+            # Ответ приходит за ~0.1 с, поэтому один мгновенный повтор ничего
+            # не стоит; второй 403 — это уже закрытый маршрут, а не случайность.
+            if test $attempt -lt 2
+                return 0
+            end
+            set -g DICTATE_FAIL_REASON "OpenRouter 403: доступ закрыт ($msg) — запрос идёт с заблокированного IP, проверь VPN/маршрут"
+        case 429
+            if test "$more" = true; and test $attempt -lt 3
+                set -g DICTATE_RETRY_WAIT (math "$attempt * 3")
+                return 0
+            end
+            set -g DICTATE_FAIL_REASON "OpenRouter 429: слишком много запросов"
+        case '5*'
+            if test "$more" = true; and test $attempt -lt 3
+                set -g DICTATE_RETRY_WAIT $attempt
+                return 0
+            end
+            set -g DICTATE_FAIL_REASON "OpenRouter $code: сервис сбоит"
+        case 000
+            # Отказ в соединении приходит сразу — один повтор. Таймаут сам съел
+            # время, поэтому второй такой же ждём, только если он влезает в
+            # бюджет (иначе мёртвая сеть = 2 × таймаут ожидания).
+            if test "$more" = true; and test $attempt -lt 2
+                if test "$cexit" != 28
+                    set -g DICTATE_RETRY_WAIT 0.5
+                    return 0
+                end
+                if test (math "round(($elapsed + $tmo) * 10)") -le (math "round($CLOUD_RETRY_BUDGET * 10)")
+                    return 0
+                end
+            end
+            if test "$cexit" = 28
+                set -g DICTATE_FAIL_REASON "OpenRouter не ответил вовремя (таймаут)"
+            else
+                set -g DICTATE_FAIL_REASON "нет соединения с OpenRouter (curl $cexit)"
+            end
+        case '*'
+            set -g DICTATE_FAIL_REASON "OpenRouter $code: $msg"
+    end
+    return 1
+end
+
 function dictate_transcribe_cloud --argument-names out seq model key
-    # Облачное распознавание через OpenRouter /audio/transcriptions
-    # (OpenAI-совместимый multipart). Все куски уходят ПАРАЛЛЕЛЬНО: на
-    # длинной записи это главный выигрыш — четыре минуты речи распознаются
-    # за время одного куска, а не всех по очереди, как на видеокарте.
-    # Кусок, на котором облако не ответило (сеть, таймаут, кончились
-    # кредиты), дораспознаётся локальным whisper — текст не теряется.
+    # Облачное распознавание через OpenRouter /audio/transcriptions. Куски
+    # уходят ПАРАЛЛЕЛЬНО: четыре минуты речи распознаются за время одного
+    # куска, а не всех по очереди, как на видеокарте.
+    # Кусок, на котором облако не ответило: при LOCAL_STT=on дораспознаётся
+    # локальным whisper; при LOCAL_STT=off — сразу ошибка (причина в
+    # $DICTATE_FAIL_REASON), запись остаётся в $FAILED_DIR, повтор:
+    # --retry-failed. Локальный откат давал 25-45 с ожидания на каждый сбой.
     # Код возврата и $DICTATE_JOB_TEXT — как у dictate_transcribe.
     set -l chunks $argv[5..-1]
     set -l n (count $chunks)
@@ -1038,57 +1421,79 @@ function dictate_transcribe_cloud --argument-names out seq model key
     set -l tmp $CHUNKS_DIR/$seq-cloud
     rm -rf $tmp; mkdir -p $tmp
 
+    # Отправка: готовим FLAC и сразу уводим curl В ФОН. Именно внешняя
+    # команда с `&`: блок begin…end & и вызов функции в фон не уходят (см.
+    # комментарий у $SELF), и «параллельные» куски на деле шли по очереди.
+    set -l ups
+    set -l tmos
+    set -l pids
+    set -l t_launch (date +%s.%N)
+    # Пауза между запусками: локальный GigaAM/OpenRouter терпят 0.3 с, Groq с
+    # лимитом 10 запросов/мин — 6.1 с (иначе 11-й и дальше куски=429 и провал).
+    set -l launch_gap 0.3
+    if string match -q '*api.groq.com*' -- "$CLOUD_URL"
+        set launch_gap $STT_FALLBACK_GAP
+    end
     for i in (seq $n)
         set -l c $chunks[$i]
         set -l bytes (stat -c %s $c 2>/dev/null; or echo 0)
         # Таймаут растёт с длиной куска: короткую фразу незачем ждать дольше
-        # ~8 с, прежде чем отдать её локальному whisper (тот справится за 2-3 с).
-        # Нормальный ответ на 10-секундную фразу — 1.5-2.5 с; первый живой
-        # запуск поймал зависшее соединение (http=000) и прождал 15 с впустую,
-        # отсюда и короткий потолок, и отдельный таймаут на соединение.
-        set -l tmo (math "max(5, round(($bytes - 44) / 32000 * 0.15 + 3.5))")
+        # ~5 с. Нормальный ответ на 10-секундную фразу — 1.5-2.5 с.
+        set -l tmo (math "max($CLOUD_MIN_TIMEOUT, round(($bytes - 44) / 32000 * $CLOUD_TIMEOUT_PER_SEC + 3.5))")
+        # Локальный сервер считает куски по очереди: n-й кусок ждёт ~(n-1)
+        # чужих прогонов, и ему нужен запас на очередь в таймауте.
+        if string match -q 'http://127.0.0.1:*' -- "$CLOUD_URL"
+            set tmo (math "round($tmo + ($n - 1) * $CLOUD_QUEUE_SEC_PER_CHUNK)")
+        end
         # FLAC без потерь и примерно вдвое легче WAV — меньше ждать аплоада.
         set -l up $c
-        # Хвост тишины у последнего куска: облачные модели любят обрезать
-        # последнее слово, если файл кончается сразу за речью.
-        set -l padf anull
-        test $i -eq $n; and set padf apad=pad_dur=0.8
-        if ffmpeg -nostdin -v error -y -i $c -af $padf -c:a flac $tmp/$i.flac 2>/dev/null
-            set up $tmp/$i.flac
-        end
-        # 402 «would exceed your available credits given your in-flight
-        # requests» приходит, когда много кусков улетает разом: OpenRouter
-        # резервирует кредиты под каждый запрос в полёте. Это временно —
-        # поэтому кусок повторяем в облаке с нарастающей паузой, а не
-        # сразу уходим в локальный whisper (которого может не быть).
-        begin
-            set -l attempt 0
-            while test $attempt -lt 5
-                set attempt (math $attempt + 1)
-                curl -s --connect-timeout 4 --max-time $tmo -o $tmp/$i.json \
-                    -w '%{http_code} curl=%{exitcode} %{time_total}s' \
-                    https://openrouter.ai/api/v1/audio/transcriptions \
-                    -H "Authorization: Bearer $key" \
-                    -F "model=$model" -F language=ru \
-                    --form-string "prompt=$prompt" \
-                    -F "file=@$up" > $tmp/$i.code 2>/dev/null
-                set -l hc (string split -f1 ' ' -- (cat $tmp/$i.code 2>/dev/null))
-                test "$hc" = 200; and break
-                test "$hc" = 400; and break
-                test "$hc" = 401; and break
-                # Зависший запрос (000) повторяем сразу, без паузы: обычный
-                # ответ приходит за 1-4 с, зависший так и так не придёт.
-                if test $attempt -lt 5; and test "$hc" != 000
-                    sleep (math "$attempt * 2")
+        # Тихий/дальний голос: поднимаем уровень до распознавания (см.
+        # STT_QUIET_MEAN в настройках). Громкие куски идут как есть, тишину
+        # не усиливаем. Усиление ограничено и оценкой пика речи (mean+18), и
+        # реальным пиком куска — чтобы клик/пауза не приводили к перекосу.
+        set -l af anull
+        set -l mn (dictate_mean_db $c)
+        set -l pk (dictate_peak_db $c)
+        if string match -qr '^-?[0-9]+(\.[0-9]+)?$' -- "$mn"; and string match -qr '^-?[0-9]+(\.[0-9]+)?$' -- "$pk"
+            if test (math "round($mn)") -le (math "round($STT_QUIET_MEAN)"); and test (math "round($pk)") -gt -65
+                set -l est (math -s1 "$mn + 18")
+                set -l g (math -s1 "$STT_QUIET_TARGET - $est")
+                set -l g_pk (math -s1 "$STT_QUIET_TARGET - $pk")
+                if test (math "round($g_pk * 10)") -lt (math "round($g * 10)")
+                    set g $g_pk
+                end
+                if test (math "round($g)") -gt (math "round($STT_QUIET_MAX_GAIN)")
+                    set g $STT_QUIET_MAX_GAIN
+                end
+                if test (math "round($g)") -ge 3
+                    set af "highpass=f=80,volume="$g"dB,alimiter=limit=0.95:level=0:latency=1"
+                    dictate_log "  chunk $i/$n: quiet audio (mean $mn dB, peak $pk dB) — STT boost +$g dB"
                 end
             end
-        end &
-        sleep 0.3
+        end
+        # Хвост тишины у последнего куска: облачные модели любят обрезать
+        # последнее слово, если файл кончается сразу за речью.
+        set -l filt "$af"
+        test $i -eq $n; and set filt "$af,apad=pad_dur=0.8"
+        if ffmpeg -nostdin -v error -y -i $c -af "$filt" -c:a flac $tmp/$i.flac 2>/dev/null
+            set up $tmp/$i.flac
+        end
+        set -a ups $up
+        set -a tmos $tmo
+        dictate_cloud_args $tmp/$i.json $model $key "$prompt" $up $tmo
+        curl $DICTATE_CURL_ARGS > $tmp/$i.code 2>/dev/null &
+        set -a pids $last_pid
+        date +%s.%N > $tmp/$i.start 2>/dev/null
+        # Старт вразбежку: OpenRouter резервирует кредиты под каждый запрос в
+        # полёте, и пачка одновременных уходила в 402 «in-flight».
+        test $i -lt $n; and sleep $launch_gap
     end
-    wait
+    test (count $pids) -gt 0; and wait $pids
 
     set -g DICTATE_JOB_TEXT ""
+    set -g DICTATE_FAIL_REASON ""
     set -l fallbacks 0
+    set -l failed 0
     for i in (seq $n)
         # "<http> curl=<код выхода curl> <время>" — для лога; 000 + curl=28 —
         # таймаут, curl=7/6 — нет соединения.
@@ -1096,32 +1501,58 @@ function dictate_transcribe_cloud --argument-names out seq model key
         set -l code (string split -f1 ' ' -- "$code_line")
         set -l text ""
         set -l ok false
-        if test "$code" = 200
+        set -l attempt 1
+        while true
             # .text может быть и пустой строкой (тишина) — это успех.
-            if jq -e '.text | type == "string"' $tmp/$i.json >/dev/null 2>&1
+            if test "$code" = 200; and jq -e '.text | type == "string"' $tmp/$i.json >/dev/null 2>&1
                 set text (jq -r '.text' $tmp/$i.json | string trim | string collect)
                 set ok true
+                break
             end
+            set -l now (date +%s.%N)
+            # Бюджет повторов считается от запуска ИМЕННО этого куска: при
+            # паузах между запусками (Groq 6 с) общий t_launch уже «просрочен»
+            # и повторы отключались бы сразу.
+            set -l t_here (cat $tmp/$i.start 2>/dev/null | string trim | string collect)
+            test -n "$t_here"; or set t_here $t_launch
+            if dictate_cloud_judge $attempt "$code_line" $tmp/$i.json (math -s2 "$now - $t_here") $tmos[$i]
+                set attempt (math $attempt + 1)
+                dictate_log "  cloud chunk $i/$n: http=$code_line — retry $attempt in $DICTATE_RETRY_WAIT s"
+                test "$DICTATE_RETRY_WAIT" != 0; and sleep $DICTATE_RETRY_WAIT
+                dictate_cloud_args $tmp/$i.json $model $key "$prompt" $ups[$i] $tmos[$i]
+                curl $DICTATE_CURL_ARGS > $tmp/$i.code 2>/dev/null
+                set code_line (cat $tmp/$i.code 2>/dev/null)
+                set code (string split -f1 ' ' -- "$code_line")
+                continue
+            end
+            break
         end
+
         if test "$ok" = false
-            set -l err (jq -r '.error.message // empty' $tmp/$i.json 2>/dev/null | string sub -l 200)
-            if not test -f $MODEL
-                dictate_log "  cloud chunk $i/$n failed (http=$code_line $err) — local model missing, no fallback"
-                rm -rf $tmp
-                set -g DICTATE_STT_USED "cloud:$model(failed)"
-                return 1
+            set -l err (jq -r 'if (.error|type)=="object" then (.error.message // "") elif (.error|type)=="string" then .error else (.message // "") end' $tmp/$i.json 2>/dev/null | string sub -l 200)
+            dictate_log "  cloud chunk $i/$n failed (http=$code_line $err) after $attempt attempt(s)"
+            if not dictate_local_enabled
+                set failed $i
+                break
             end
-            dictate_log "  cloud chunk $i/$n failed (http=$code_line $err) — local whisper"
+            if not test -f $MODEL
+                set -g DICTATE_FAIL_REASON "$DICTATE_FAIL_REASON; локальной модели нет"
+                dictate_log "  chunk $i/$n: local model missing, no fallback"
+                set failed $i
+                break
+            end
+            dictate_log "  chunk $i/$n: local whisper fallback"
             set fallbacks (math "$fallbacks + 1")
             if not dictate_whisper_with_retry $chunks[$i] $out-c$i "chunk $i/$n (local fallback)"
-                rm -rf $tmp
-                set -g DICTATE_STT_USED "cloud:$model+local($fallbacks)"
-                return 1
+                set -g DICTATE_FAIL_REASON "$DICTATE_FAIL_REASON; локальный whisper тоже упал"
+                set failed $i
+                break
             end
+            set -g DICTATE_FAIL_REASON ""
             set text "$DICTATE_CHUNK_TEXT"
         end
 
-        # ── страховка от молчаливой обрезки ────────────────────────────
+        # ── страховка от молчаливой обрезки (только при LOCAL_STT=on) ─────
         # Облачная модель может ответить 200 и текстом только за начало
         # куска: хвост пропадает без единой ошибки (ровно так ведёт себя
         # gpt-4o-transcribe на длинном аудио). Поэтому удачный ответ тоже
@@ -1131,7 +1562,9 @@ function dictate_transcribe_cloud --argument-names out seq model key
         # аномалия. Такой кусок дораспознаём локально и берём более
         # длинный текст: ложное срабатывание стоит только лишнего прогона
         # whisper, а пропущенная обрезка — потерянной половины диктовки.
-        if test "$ok" = true
+        # При LOCAL_STT=off проверять нечем — и не нужно: mini-transcribe
+        # длинные куски проходит целиком.
+        if test "$ok" = true; and dictate_local_enabled
             set -l cbytes (stat -c %s $chunks[$i] 2>/dev/null; or echo 0)
             set -l csecs (math -s2 "($cbytes - 44) / 32000")
             set -l tlen (string length -- "$text")
@@ -1169,6 +1602,16 @@ function dictate_transcribe_cloud --argument-names out seq model key
     end
     rm -rf $tmp
 
+    if test $failed -gt 0
+        if test $fallbacks -gt 0
+            set -g DICTATE_STT_USED "cloud:$model+local($fallbacks)"
+        else
+            set -g DICTATE_STT_USED "cloud:$model(failed)"
+        end
+        dictate_log "  cloud STT failed at chunk $failed/$n: $DICTATE_FAIL_REASON"
+        return 1
+    end
+
     if test $fallbacks -eq 0
         set -g DICTATE_STT_USED "cloud:$model"
     else if test $fallbacks -eq $n
@@ -1198,7 +1641,14 @@ function dictate_transcribe --argument-names wav out seq
     # снова, переиспользуем уже нарезанное вместо повторной нарезки.
     # Конфиг облака читаем ЗДЕСЬ, до нарезки: от того, пойдёт ли задание в
     # облако, зависит размер куска ($CLOUD_CHUNK_SECONDS).
+    set -g DICTATE_FAIL_REASON ""
     set -l stt (dictate_stt_config)
+    if test -z "$stt"; and not dictate_local_enabled
+        set -g DICTATE_FAIL_REASON "облако не настроено (нет ключа OpenRouter), а локальный whisper выключен"
+        set -g DICTATE_STT_USED none
+        dictate_log "JOB $seq: $DICTATE_FAIL_REASON"
+        return 1
+    end
     set -l chunk_secs $CHUNK_SECONDS
     if test -n "$stt"; and test $CLOUD_CHUNK_SECONDS -lt $chunk_secs
         set chunk_secs $CLOUD_CHUNK_SECONDS
@@ -1220,6 +1670,8 @@ function dictate_transcribe --argument-names wav out seq
             set start $saved
         end
     end
+    # Индекс — след прогона локальным whisper; облако всегда идёт с нуля.
+    dictate_local_enabled; or set start 1
     if test $start -gt 1; and test -f $partial_file
         set -g DICTATE_JOB_TEXT (cat $partial_file 2>/dev/null | string collect)
         dictate_log "JOB $seq: resuming at chunk $start/"(count $chunks)", "(string length -- "$DICTATE_JOB_TEXT")" chars already recognized"
@@ -1232,7 +1684,27 @@ function dictate_transcribe --argument-names wav out seq
         if test -n "$stt"
             set -l p (string split \t -- "$stt")
             dictate_transcribe_cloud $out $seq $p[1] $p[2] $chunks
-            return $status
+            set -l rc $status
+            if test $rc -ne 0
+                set -l fb (dictate_stt_fallback_config | string collect)
+                if test -n "$fb"
+                    set -l fp (string split \t -- "$fb")
+                    set -l saved_url $CLOUD_URL
+                    set -l saved_reason "$DICTATE_FAIL_REASON"
+                    set -g CLOUD_URL $STT_FALLBACK_URL
+                    dictate_log "JOB $seq: 1-е облако не ответило ($saved_reason) — повтор через резерв $fp[1]"
+                    dictate_transcribe_cloud $out $seq $fp[1] $fp[2] $chunks
+                    set rc $status
+                    set -g CLOUD_URL $saved_url
+                    if test $rc -eq 0
+                        set -g DICTATE_STT_USED "cloud:$fp[1](fallback, 1-е: $saved_reason)"
+                        set -g DICTATE_FAIL_REASON ""
+                    else
+                        set -g DICTATE_FAIL_REASON "ни OpenRouter, ни резерв: $DICTATE_FAIL_REASON"
+                    end
+                end
+            end
+            return $rc
         end
     end
 
@@ -1339,6 +1811,15 @@ function dictate_process_job --argument-names job
     # рабочий микрофон в тихой комнате даёт -60…-45 дБ, все нули — это -91 дБ.
     set -l peak_db (dictate_peak_db $wav)
     if test -n "$peak_db"; and test (math "round($peak_db)") -le -80
+        # Сначала отличаем «залип EE» от «PipeWire вообще не видит устройств»:
+        # 09.12.2026 после сноса /dev карты пропали, и перезапуск EE не помогал.
+        set -l raw_src (dictate_raw_source)
+        if test -z "$raw_src"
+            dictate_log "JOB $seq: SILENT input (peak $peak_db dB), ALSA-входов нет — restarting wireplumber"
+            notify-send "Диктовка: пропал микрофон" "PipeWire не видит звуковые устройства. Перезапускаю WirePlumber — подожди пару секунд и повтори SUPER+U."
+            systemctl --user restart wireplumber.service >/dev/null 2>&1 &
+            return
+        end
         dictate_log "JOB $seq: SILENT input (peak $peak_db dB) — audio path dead, restarting easyeffects"
         notify-send "Диктовка: микрофон молчит" "Аудиотракт не отдаёт звук (обычно залип EasyEffects). Перезапускаю обработку — повтори SUPER+U."
         systemctl --user restart easyeffects.service >/dev/null 2>&1 &
@@ -1355,20 +1836,23 @@ function dictate_process_job --argument-names job
     set -l text "$DICTATE_JOB_TEXT"
 
     if test $transcribed -ne 0
-        # whisper не дошёл до конца — практически всегда это сброс видеокарты
-        # (см. комментарий у $CHUNK_SECONDS в шапке файла). Запись НЕ удаляем:
-        # раньше строкой ниже стоял безусловный `rm -f $wav`, и надиктованное
-        # пропадало насовсем именно из-за него.
+        # Распознавание не дошло до конца: облако не ответило (причина — в
+        # $DICTATE_FAIL_REASON) или, при LOCAL_STT=on, упал и локальный whisper
+        # (практически всегда это сброс видеокарты, см. $CHUNK_SECONDS в шапке).
+        # Запись НЕ удаляем: раньше строкой ниже стоял безусловный `rm -f $wav`,
+        # и надиктованное пропадало насовсем именно из-за него.
+        set -l why "$DICTATE_FAIL_REASON"
+        test -n "$why"; or set why "распознавание оборвалось"
         set -l saved (dictate_strip_hallucinations "$text" | string collect)
         dictate_save_failed $seq "$wav" "$spec" "$saved"
         if test -n "$saved"
-            notify-send "Диктовка: распознавание оборвалось" \
-                "Распознанная часть — в буфере обмена. Запись цела, повтор: whisper-dictate --retry-failed"
+            notify-send "Диктовка: не распозналось" \
+                "$why. Распознанная часть — в буфере обмена. Запись цела, повтор: whisper-dictate --retry-failed"
         else
-            notify-send "Диктовка: распознавание оборвалось" \
-                "Запись сохранена и не потеряна. Повтор: whisper-dictate --retry-failed"
+            notify-send "Диктовка: не распозналось" \
+                "$why. Запись сохранена и не потеряна. Повтор: whisper-dictate --retry-failed"
         end
-        dictate_log "JOB $seq: FAILED after retries — wav kept, "(string length -- "$saved")" chars salvaged"
+        dictate_log "JOB $seq: FAILED — $why — wav kept, "(string length -- "$saved")" chars salvaged"
         return
     end
 
@@ -1391,13 +1875,18 @@ function dictate_process_job --argument-names job
         return
     end
 
+    # Лёгкая чистка расшифровки перед вставкой (пунктуация, регистр,
+    # слова-паразиты, очевидные ошибки STT). Сбой чистки — исходный текст.
+    dictate_polish_text $seq "$text"
+    set text "$DICTATE_POLISHED"
 
     # Одна строка на задание, читаемая глазами и грепаемая скриптом. xN — это
     # во сколько раз распознавание быстрее реального времени: именно оно
     # показывает, стоит ли трогать whisper, а не абсолютные секунды, которые
     # зависят от длины записи.
     set -l d_whisper (math -s2 "$t_whisper - $t_start")
-    set -l d_total (math -s2 "(date +%s.%N) - $t_start")
+    set -l t_now (date +%s.%N)
+    set -l d_total (math -s2 "$t_now - $t_start")
     set -l rt ""
     if test (math "round($audio_secs * 100)") -gt 0
         set rt " ("(math -s1 "$audio_secs / $d_whisper")"x realtime)"
@@ -1439,12 +1928,17 @@ end
 
 function dictate_cancel_recording
     # Текущая запись выбрасывается целиком: ни задания, ни WAV, ни вставки.
+    # Резервная дорожка (сырой микрофон) — часть той же записи, её тоже уносим:
+    # иначе на каждый отменённый START в кеше оставался осиротевший -raw.wav.
     test -d $LOCKDIR; or return 1
     set -l seq (cat $LOCKDIR/seq 2>/dev/null)
     set -l wav (cat $LOCKDIR/wav 2>/dev/null)
+    set -l raw_wav (cat $LOCKDIR/raw_wav 2>/dev/null)
     dictate_kill_lock
     sleep 0.2
     test -n "$wav"; and rm -f $wav
+    test -n "$raw_wav"; or set raw_wav (dictate_raw_wav $wav)
+    test -n "$raw_wav"; and rm -f $raw_wav
     dictate_log "CANCEL $seq: recording discarded"
     return 0
 end
@@ -1527,13 +2021,22 @@ function dictate_start
     if test "$rec_target" != default; and pactl list short sources 2>/dev/null | string match -q "*$rec_target*"
         set rec_args --target $rec_target
     end
-    pw-record $rec_args --rate 16000 --channels 1 --format s16 $wav &
+    # --quality 10: ресемплинг 48→16 кГц лучшего качества (по умолчанию 4);
+    # для дальнего/тихого голоса меньше призвуков на согласных.
+    pw-record $rec_args --rate 16000 --channels 1 --format s16 --quality 10 $wav &
     echo $last_pid > $LOCKDIR/pw.pid
 
     # Вторая дорожка — сырой микрофон, параллельно с обработанной. Стоит
     # копейки (16 кГц моно = 32 КБ/с), зато если EasyEffects отдаст тишину,
-    # на стопе возьмём её и диктовка не потеряется.
+    # на стопе возьмём её и диктовка не потеряется. Если RECORD_TARGET=default
+    # и источник по умолчанию УЖЕ сырой микрофон, дубль не пишем.
     set -l raw_target (dictate_raw_source)
+    if test "$rec_target" = default; and test -n "$raw_target"
+        set -l default_src (pactl get-default-source 2>/dev/null | string trim | string collect)
+        if test "$default_src" = "$raw_target"
+            set raw_target ""
+        end
+    end
     if test -n "$raw_target"; and test "$raw_target" != "$rec_target"
         set -l raw_wav (dictate_raw_wav $wav)
         echo $raw_wav > $LOCKDIR/raw_wav
@@ -1631,6 +2134,16 @@ switch "$argv[1]"
         exit 0
     case --retry-failed
         dictate_retry_failed
+        exit 0
+    case --learn-rules
+        set -l rulesf (string replace -r '^~' $HOME -- "$POLISH_RULES_FILE")
+        set -l rulesaf (string replace -r '^~' $HOME -- "$POLISH_RULES_AUTO_FILE")
+        set -l keyf (string replace -r '^~' $HOME -- "$POLISH_KEY_FILE")
+        env POLISH_RULES_FILE=$rulesf POLISH_RULES_AUTO_FILE=$rulesaf POLISH_KEY_FILE=$keyf \
+            POLISH_MODEL=$POLISH_MODEL POLISH_URL=$POLISH_URL \
+            POLISH_LEARN_EVERY=$POLISH_LEARN_EVERY POLISH_LEARN_TARGET=$POLISH_LEARN_TARGET \
+            POLISH_AUTO_SWITCH=$POLISH_AUTO_SWITCH DICTATE_USER_CONF=$WD_USER_CONF \
+            python3 $WD_LIBDIR/polish-learn.py --force
         exit 0
     case --sync
         test -n "$argv[2]"; and sleep $argv[2]

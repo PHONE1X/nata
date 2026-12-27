@@ -1,0 +1,21 @@
+[package]
+name = "nata-settings"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Нативные настройки голосовой диктовки Nata"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "whisper-dictate-gui"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_6"] }
+adw = { package = "libadwaita", version = "0.7.2", features = ["v1_2"] }
+tempfile = "3"
+fs2 = "0.4"
+serde_json = "1"
+zeroize = "1"
+libc = "0.2"
