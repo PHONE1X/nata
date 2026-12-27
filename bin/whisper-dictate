@@ -120,6 +120,9 @@ end
 source $WD_LIBDIR/common.fish
 source $WD_LIBDIR/wm.fish
 
+# Записи, текст и рабочие файлы приватны уже при создании.
+umask 077
+
 set -g DICT_DIR ~/.cache/dictate
 set -g LOCKDIR $DICT_DIR/recording.lock   # идёт запись (создаётся атомарным mkdir)
 set -g QUEUE_DIR $DICT_DIR/queue          # задания, ждущие распознавания
@@ -309,7 +312,7 @@ set -g STT_FALLBACK_URL (wd_conf STT_FALLBACK_URL https://api.groq.com/openai/v1
 # endpoint (по умолчанию Gemini через ключ из ~/.config/opencode/keys).
 # Любой сбой (нет ключа, таймаут, пустой/подозрительный ответ) — вставляется
 # исходный текст без чистки, диктовка не теряется. POLISH=off — выключить.
-set -g POLISH (wd_conf POLISH on)
+set -g POLISH (wd_conf POLISH off)
 set -g POLISH_URL (wd_conf POLISH_URL https://generativelanguage.googleapis.com/v1beta/openai/chat/completions)
 set -g POLISH_MODEL (wd_conf POLISH_MODEL gemini-3.1-flash-lite)
 set -g POLISH_KEY_FILE (wd_conf POLISH_KEY_FILE $HOME/.config/opencode/keys/google-aistudio.key)
@@ -602,14 +605,21 @@ function dictate_polish_text --argument-names seq text
         set ptmo (math "round($POLISH_TIMEOUT + $L / 400)")
         set maxtok (math "min(16384, round($L / 1.5))")
     end
-    set -l body (jq -n -c --arg model "$POLISH_MODEL" --arg sys "$sys" --arg user "$text" \
+    set -l req (mktemp "$DICT_DIR/.polish-request.XXXXXX")
+    test -n "$req"; or return 0
+    printf '%s' "$text" | jq -Rs --arg model "$POLISH_MODEL" --arg sys "$sys" \
         --argjson mt $maxtok \
-        '{model:$model,messages:[{role:"system",content:$sys},{role:"user",content:$user}],temperature:0,max_tokens:$mt}')
+        '{model:$model,messages:[{role:"system",content:$sys},{role:"user",content:.}],temperature:0,max_tokens:$mt}' > "$req"
+    if test $pipestatus[2] -ne 0
+        rm -f -- "$req"
+        return 0
+    end
     set -l tmp $DICT_DIR/polish-$seq.json
     set -l t0 (date +%s.%N)
-    set -l code (curl -s --max-time $ptmo -o $tmp -w '%{http_code}' \
-        -H "Authorization: Bearer $key" -H "Content-Type: application/json" \
-        -d "$body" "$POLISH_URL" 2>/dev/null | string collect)
+    set -l code (printf 'Authorization: Bearer %s\n' "$key" | curl -q -s --max-time $ptmo -o $tmp -w '%{http_code}' \
+        -H @- -H "Content-Type: application/json" \
+        --data-binary "@$req" --url "$POLISH_URL" 2>/dev/null | string collect)
+    rm -f -- "$req"
     set -l t1 (date +%s.%N)
     set -l dt (math -s2 "$t1 - $t0")
     if test "$code" != 200
@@ -658,7 +668,10 @@ end
 function dictate_polish_learn --argument-names raw polished
     set -l pairs_file $HOME/.local/state/dictate/polish-pairs.jsonl
     mkdir -p (dirname $pairs_file)
-    set -l line (jq -cn --arg raw "$raw" --arg polished "$polished" '{raw:$raw,polished:$polished,ts:(now|floor)}' 2>/dev/null)
+    set -l line (begin
+        printf '%s' "$raw" | jq -Rs .
+        printf '%s' "$polished" | jq -Rs .
+    end | jq -cs '{raw:.[0],polished:.[1],ts:(now|floor)}' 2>/dev/null)
     test -n "$line"; or return 0
     printf '%s\n' "$line" >> $pairs_file
     chmod 600 $pairs_file 2>/dev/null
@@ -1276,6 +1289,13 @@ function dictate_stt_config
     # Печатает "<модель>\t<ключ OpenRouter>", если распознавать в облаке, и
     # ничего — если локально (или облако не настроено). DICTATE_STT в
     # окружении перебивает кейринг (для отладки: DICTATE_STT=local).
+    if wd_is_loopback_stt "$CLOUD_URL"
+        # Формат ответа сохранён. Локальный HTTP-сервис не получает секретов.
+        printf 'local\tlocal\n'
+        return 0
+    end
+    # Не посылаем речь/секреты по незащищённому внешнему HTTP.
+    string match -qr '^https://' -- "$CLOUD_URL"; or return 1
     set -l secret (dictate_secrets | string collect)
     set -l stt "$DICTATE_STT"
     test -n "$stt"; or set stt (echo "$secret" | jq -r '.apiKeys.dictationStt // empty' 2>/dev/null)
@@ -1286,13 +1306,6 @@ function dictate_stt_config
     set -l model ""
     if string match -q 'openrouter:*' -- "$stt"
         set model (string replace 'openrouter:' '' -- "$stt")
-    end
-    if string match -qr '^http://(127\.0\.0\.1|localhost):[0-9]+' -- "$CLOUD_URL"
-        test -n "$model"; or set model local
-        set -l key (echo "$secret" | jq -r '.apiKeys.openrouter // empty' 2>/dev/null)
-        test -n "$key"; or set key local
-        printf '%s\t%s\n' "$model" "$key"
-        return 0
     end
     string match -q 'openrouter:*' -- "$stt"; or return 1
     test -n "$model"; or return 1
@@ -1311,6 +1324,9 @@ end
 function dictate_stt_fallback_config
     # Печатает "<модель>\t<ключ>", если задан резервный провайдер (Groq) и
     # для него есть ключ. Пусто — резерва нет.
+    # Локальная ошибка не разрешает передачу записи провайдеру в интернете.
+    wd_is_loopback_stt "$CLOUD_URL"; and return 1
+    string match -qr '^https://' -- "$CLOUD_URL"; or return 1
     set -l fb $STT_FALLBACK
     string match -q 'groq:*' -- "$fb"; or return 1
     set -l model (string replace 'groq:' '' -- "$fb")
@@ -1334,13 +1350,17 @@ function dictate_cloud_args --argument-names out model key prompt up tmo
     # запускается и в фон (куски идут параллельно), и синхронно (повтор), а
     # сама функция в фон не уходит — fish в неинтерактивном режиме выполняет
     # её синхронно.
-    set -g DICTATE_CURL_ARGS -s --connect-timeout 4 --max-time $tmo -o $out \
+    set -g DICTATE_CURL_ARGS -q -s --connect-timeout 4 --max-time $tmo -o $out \
         -w '%{http_code} curl=%{exitcode} %{time_total}s' \
-        $CLOUD_URL \
-        -H "Authorization: Bearer $key" \
-        -F "model=$model" -F language=ru \
+        --url "$CLOUD_URL" \
+        --form-string "model=$model" -F language=ru \
         --form-string "prompt=$prompt" \
         -F "file=@$up"
+    if wd_is_loopback_stt "$CLOUD_URL"
+        set -a DICTATE_CURL_ARGS --noproxy '*'
+    else
+        set -a DICTATE_CURL_ARGS -H @-
+    end
 end
 
 function dictate_cloud_judge --argument-names attempt code_line json elapsed tmo
@@ -1456,7 +1476,7 @@ function dictate_transcribe_cloud --argument-names out seq model key
         set -l tmo (math "max($CLOUD_MIN_TIMEOUT, round(($bytes - 44) / 32000 * $CLOUD_TIMEOUT_PER_SEC + 3.5))")
         # Локальный сервер считает куски по очереди: n-й кусок ждёт ~(n-1)
         # чужих прогонов, и ему нужен запас на очередь в таймауте.
-        if string match -q 'http://127.0.0.1:*' -- "$CLOUD_URL"
+        if wd_is_loopback_stt "$CLOUD_URL"
             set tmo (math "round($tmo + ($n - 1) * $CLOUD_QUEUE_SEC_PER_CHUNK)")
         end
         # FLAC без потерь и примерно вдвое легче WAV — меньше ждать аплоада.
@@ -1495,7 +1515,7 @@ function dictate_transcribe_cloud --argument-names out seq model key
         set -a ups $up
         set -a tmos $tmo
         dictate_cloud_args $tmp/$i.json $model $key "$prompt" $up $tmo
-        curl $DICTATE_CURL_ARGS > $tmp/$i.code 2>/dev/null &
+        printf 'Authorization: Bearer %s\n' "$key" | curl $DICTATE_CURL_ARGS > $tmp/$i.code 2>/dev/null &
         set -a pids $last_pid
         date +%s.%N > $tmp/$i.start 2>/dev/null
         # Старт вразбежку: OpenRouter резервирует кредиты под каждый запрос в
@@ -1534,7 +1554,7 @@ function dictate_transcribe_cloud --argument-names out seq model key
                 dictate_log "  cloud chunk $i/$n: http=$code_line — retry $attempt in $DICTATE_RETRY_WAIT s"
                 test "$DICTATE_RETRY_WAIT" != 0; and sleep $DICTATE_RETRY_WAIT
                 dictate_cloud_args $tmp/$i.json $model $key "$prompt" $ups[$i] $tmos[$i]
-                curl $DICTATE_CURL_ARGS > $tmp/$i.code 2>/dev/null
+                printf 'Authorization: Bearer %s\n' "$key" | curl $DICTATE_CURL_ARGS > $tmp/$i.code 2>/dev/null
                 set code_line (cat $tmp/$i.code 2>/dev/null)
                 set code (string split -f1 ' ' -- "$code_line")
                 continue

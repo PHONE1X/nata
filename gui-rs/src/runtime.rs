@@ -406,11 +406,17 @@ fn http_status(data: &[u8]) -> Option<u16> {
         .parse()
         .ok()
 }
+fn valid_health_body(port: u16, bytes: &[u8]) -> bool {
+    let Ok(data) = serde_json::from_slice::<serde_json::Value>(bytes) else { return false; };
+    let ready = matches!(data.get("status").and_then(|s| s.as_str()), Some("ok" | "ready" | "healthy"))
+        || data.get("ready").and_then(|v| v.as_bool()) == Some(true);
+    ready && (port != 19002 || data.get("model").and_then(|v| v.as_str()) == Some("tinyasr-ru"))
+}
 fn health_check(addr: SocketAddr) -> Result<String, String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
         .map_err(|_| format!("{}: TCP недоступен", addr.port()))?;
     let tcp = |reason: &str| {
-        Ok(format!(
+        Err(format!(
             "{}: TCP доступен; HTTP /health не подтверждён ({reason})",
             addr.port()
         ))
@@ -436,9 +442,7 @@ fn health_check(addr: SocketAddr) -> Result<String, String> {
             Err(_) => return tcp("нет HTTP-ответа"),
         };
         data.extend_from_slice(&buf[..n]);
-        if data.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
+        // Connection: close; a complete header is not a service identity.
     }
     if !data.windows(4).any(|w| w == b"\r\n\r\n") {
         return tcp("нет полных HTTP-заголовков");
@@ -447,6 +451,11 @@ fn health_check(addr: SocketAddr) -> Result<String, String> {
         return tcp("неверный HTTP-ответ");
     };
     if (200..300).contains(&status) {
+        if data.len() >= 8192 { return tcp("слишком большой ответ /health"); }
+        let offset = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        if !valid_health_body(addr.port(), &data[offset..]) {
+            return tcp("нет подтверждения ожидаемой модели или готовности в JSON");
+        }
         Ok(format!(
             "{}: HTTP /health подтвердился ({status}); тест распознавания не выполнялся",
             addr.port()
@@ -625,7 +634,7 @@ mod tests {
     use super::*;
     #[test]
     fn exact_key_names_only() {
-        let result = key_status_text("Сохранённые имена ключей:\nopenrouter\nsk-or-v1-hidden\nAIzaSecret\ngemini=raw\ndeepl\n");
+        let result = key_status_text(concat!("Сохранённые имена ключей:\nopenrouter\nsk-or-", "v1-hidden\nAIzaSecret\ngemini=raw\ndeepl\n"));
         assert!(result.contains("openrouter: сохранён"));
         assert!(result.contains("gemini: не указан"));
         assert!(!result.contains("deepl"));
@@ -677,6 +686,15 @@ mod tests {
         assert!(timestamped("2026-12-27 21:00:00 JOB 1 done"));
         assert!(!timestamped("OPENROUTER_API_KEY=raw"));
     }
+    #[test]
+    fn health_checks_json_and_expected_tinyasr() {
+        assert!(valid_health_body(19002, br#"{"status":"ok","model":"tinyasr-ru"}"#));
+        assert!(!valid_health_body(19002, br#"{"status":"ok"}"#));
+        assert!(!valid_health_body(19002, br#"{"status":"starting","model":"tinyasr-ru"}"#));
+        assert!(!valid_health_body(19001, b"<html>not STT</html>"));
+        assert!(valid_health_body(19001, br#"{"ready":true}"#));
+    }
+
     #[test]
     fn health_reply_requires_complete_http_response() {
         assert_eq!(

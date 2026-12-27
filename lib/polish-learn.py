@@ -77,36 +77,21 @@ def write_json(p, obj):
 
 
 def acquire():
-    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    # Отдельный файл, а не каталог с owner. Kernel освобождает flock при
+    # выходе процесса, даже аварийном. Не unlink: все работники блокируют один inode.
+    os.makedirs(os.path.dirname(LOCK), mode=0o700, exist_ok=True)
+    fd = os.open(LOCK + ".flock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        os.mkdir(LOCK)
-    except FileExistsError:
-        try:
-            if time.time() - os.stat(LOCK).st_mtime > 300:
-                os.rmdir(LOCK)
-                os.mkdir(LOCK)
-            else:
-                return None
-        except OSError:
-            return None
-    fd = os.open(os.path.join(LOCK, "owner"), os.O_CREAT | os.O_WRONLY, 0o600)
-    os.write(fd, str(os.getpid()).encode())
-    os.close(fd)
-    return LOCK
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
 
 
 def release(lock):
-    if not lock:
-        return
-    try:
-        for f in ("owner",):
-            try:
-                os.unlink(os.path.join(lock, f))
-            except OSError:
-                pass
-        os.rmdir(lock)
-    except OSError:
-        pass
+    if lock is not None:
+        os.close(lock)
 
 
 def api_key():
@@ -314,7 +299,7 @@ def main():
     if state.get("failed_at", 0) and time.time() - state["failed_at"] < 300 and not force:
         return 0
     lock = acquire()
-    if not lock:
+    if lock is None:
         return 0
     try:
         pairs = read_pairs()
@@ -323,7 +308,7 @@ def main():
         new_pairs = pairs[processed:]
         if not new_pairs:
             return 0
-        batch = new_pairs[-20:]
+        batch = new_pairs[:20]
         text, err = ask_gemini(batch)
         if err:
             state["failed_at"] = int(time.time())
@@ -333,7 +318,7 @@ def main():
         known = existing_rules(AUTO_RULES) + existing_rules(USER_RULES)
         new_rules = parse_rules(text, batch, known)
         # Отмечаем обработанными только реально взятые пары (даже если правил 0).
-        state["processed"] = processed + len(new_pairs)
+        state["processed"] = processed + len(batch)
         state.pop("failed_at", None)
         if new_rules:
             os.makedirs(os.path.dirname(AUTO_RULES), exist_ok=True)
@@ -345,7 +330,7 @@ def main():
                     f.write(f"{pat}\t{rep}\n")
             os.chmod(AUTO_RULES, 0o600)
         total = count_rules([AUTO_RULES, USER_RULES])
-        msg = f"обработано новых пар: {len(new_pairs)}, добавлено правил: {len(new_rules)}, всего правил: {total}"
+        msg = f"обработано новых пар: {len(batch)}, добавлено правил: {len(new_rules)}, всего правил: {total}"
         if AUTO_SWITCH and total >= TARGET:
             conf_polish = ""
             try:

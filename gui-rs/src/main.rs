@@ -87,7 +87,7 @@ fn local_whisper_ready() -> bool {
 
 /// Однокнопочная настройка: выбирает рабочий STT (локальный сервер → OpenRouter
 /// по ключу → локальный whisper) и чистку (Gemini по ключу → локальные правила).
-fn quick_setup(also_bind: bool) -> Result<String, String> {
+fn quick_setup(also_bind: bool, local_only: bool) -> Result<String, String> {
     let mut changes: Vec<(String, String)> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
     if runtime::health(19002).is_ok() {
@@ -96,6 +96,8 @@ fn quick_setup(also_bind: bool) -> Result<String, String> {
             "http://127.0.0.1:19002/v1/audio/transcriptions".into(),
         ));
         lines.push("STT: TinyASR — локальный сервер :19002 (быстро, без облака)".into());
+    } else if local_only {
+        return Err("TinyASR на :19002 не подтвердил готовность. Конфигурация не изменена; облако не выбрано.".into());
     } else if runtime::health(19001).is_ok() {
         changes.push((
             "CLOUD_URL".into(),
@@ -118,7 +120,11 @@ fn quick_setup(also_bind: bool) -> Result<String, String> {
     } else {
         lines.push("STT: не выбран — нет локального сервера и ключа OpenRouter. Добавь ключ на странице «API-ключи» и нажми ещё раз.".into());
     }
-    if gemini_key_present() {
+    if local_only {
+        let mode = if config::get("POLISH", "off") == "rules" { "rules" } else { "off" };
+        changes.push(("POLISH".into(), mode.into()));
+        lines.push(format!("Чистка: {mode}; текст в Gemini не отправляется. Облачный режим можно включить отдельно."));
+    } else if gemini_key_present() {
         changes.push(("POLISH".into(), "on".into()));
         lines.push("Чистка: Gemini (облако) — ключ Google найден".into());
     } else {
@@ -167,9 +173,9 @@ fn overview() -> gtk::Box {
     qbtn.connect_clicked(move |b| {
         let bind = qbind.is_active();
         let out_label = qout_a.clone();
-        ui::job(b, &out_label, move || quick_setup(bind));
+        ui::job(b, &out_label, move || quick_setup(bind, false));
     });
-    let inst = ui::action(&quick, "Установить локальный TinyASR и настроить всё (1 клик)");
+    let inst = ui::action(&quick, "Установить TinyASR и включить полностью локальную диктовку");
     let ibind = bind_box.clone();
     let qout_b = qout.clone();
     inst.connect_clicked(move |b| {
@@ -178,7 +184,7 @@ fn overview() -> gtk::Box {
         ui::job(b, &out_label, move || {
             let mut msg = runtime::setup(&["tinyasr", "install"])?;
             msg.push('\n');
-            msg.push_str(&quick_setup(bind)?);
+            msg.push_str(&quick_setup(bind, true)?);
             Ok(msg)
         });
     });

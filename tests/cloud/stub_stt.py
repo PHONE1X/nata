@@ -14,7 +14,7 @@ counter = [0]
 T0 = time.time()
 import os
 os.makedirs("/tmp/opencode/nt", exist_ok=True)
-log = open("/tmp/opencode/nt/stub.log", "a", buffering=1)
+log = open(sys.argv[3], "a", buffering=1)
 
 BODIES = {
     "403": (403, {"success": False, "error": "Access denied by security policy."}),
@@ -59,7 +59,11 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-        log.write("req#%d item=%s in=%.2f out=%.2f code=%d\n" % (i, item, t_in, time.time() - T0, code))
+        log.write("req#%d item=%s in=%.2f out=%.2f code=%d authorization=%s\n" % (i, item, t_in, time.time() - T0, code, "present" if self.headers.get("Authorization") else "absent"))
 
 
-ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+with ThreadingHTTPServer(("127.0.0.1", port), H) as srv:
+    if len(sys.argv) > 4:
+        with open(sys.argv[4], "w") as f:
+            print(srv.server_address[1], file=f)
+    srv.serve_forever()

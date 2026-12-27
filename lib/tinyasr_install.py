@@ -12,6 +12,8 @@ tinypar, ставит пользовательский systemd-юнит tinyasr-
 """
 import argparse
 import gzip
+import hashlib
+import tempfile
 import os
 import shutil
 import subprocess
@@ -24,10 +26,11 @@ PINNED = "39021c5372df3d311c9968583c60331e03ab097b"
 UPSTREAM = "https://github.com/dkaraush/tinyasr.git"
 RAW = f"https://raw.githubusercontent.com/dkaraush/tinyasr/{PINNED}/models/{{}}.gz"
 HF = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/{}.gz"
+# SHA-256 и размер после распаковки, upstream commit PINNED.
 MODELS = [
-    ("en-ru-uk.tzf", 30_000_000),
-    ("silero_vad.onnx", 1_000_000),
-    ("tinypar.tpar", 500_000),
+    ("en-ru-uk.tzf", 38257705, "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69"),
+    ("silero_vad.onnx", 2204103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
+    ("tinypar.tpar", 809036, "0a1d94dd4580a67ba3a38946ff66681e2640bf02e411604410a12b6103896ac9"),
 ]
 DEFAULT_DATA = Path("~/.local/share/whisper-dictate/tinyasr")
 UNIT_NAME = "tinyasr-stt.service"
@@ -64,8 +67,8 @@ def fetch_source(data: Path):
         say(f"Исходники TinyASR уже есть: {src}")
     else:
         say("Скачиваю исходники TinyASR (sparse, ~3 МБ)…")
-        if src.exists():
-            shutil.rmtree(src)
+        if src.exists() or src.is_symlink():
+            raise RuntimeError(f"Каталог {src} уже занят. Не удаляю его; укажите отдельный каталог.")
         src.mkdir(parents=True)
         run_quiet(["git", "init", "-q"], cwd=src)
         run_quiet(["git", "remote", "add", "origin", UPSTREAM], cwd=src)
@@ -90,50 +93,60 @@ def fetch_source(data: Path):
     say(f"Готово: {data / 'libtinyasr.so'}")
 
 
-def download_one(data: Path, out_name: str, min_size: int):
-    gz_name = out_name
+def correct_file(path: Path, size: int, digest: str):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+        return False
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest() == digest
+
+
+def download_one(data: Path, out_name: str, size: int, digest: str):
     models = data / "models"
-    models.mkdir(parents=True, exist_ok=True)
+    models.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if models.is_symlink():
+        raise RuntimeError("Каталог моделей не должен быть символьной ссылкой")
     out = models / out_name
-    if out.is_file() and out.stat().st_size >= min_size:
-        say(f"Модель уже есть: {out.name} ({out.stat().st_size / 1048576:.1f} МБ)")
+    if correct_file(out, size, digest):
+        say(f"Модель проверена: {out.name} ({size} байт)")
         return
     last_err = None
     for tmpl in (RAW, HF):
-        url = tmpl.format(gz_name)
-        tmp = models / (out_name + ".tmp")
-        gz = models / (out_name + ".gz.tmp")
         try:
-            say(f"Скачиваю {gz_name}.gz…")
-            req = urllib.request.Request(url, headers={"User-Agent": "nata-tinyasr/1"})
-            with urllib.request.urlopen(req, timeout=120) as r, open(gz, "wb") as f:
-                total = int(r.headers.get("Content-Length") or 0)
-                got = 0
-                last = 0
-                while True:
-                    chunk = r.read(1 << 20)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    got += len(chunk)
-                    if total and got - last >= 5 * (1 << 20):
-                        last = got
-                        say(f"  {got / 1048576:.0f}/{total / 1048576:.0f} МБ")
-            with gzip.open(gz, "rb") as g, open(tmp, "wb") as f:
-                shutil.copyfileobj(g, f)
-            if tmp.stat().st_size < min_size:
-                raise RuntimeError(f"файл слишком маленький: {tmp.stat().st_size}")
-            os.replace(tmp, out)
-            for p in (gz, tmp):
-                p.unlink(missing_ok=True)
-            say(f"  готово: {out} ({out.stat().st_size / 1048576:.1f} МБ)")
-            return
-        except Exception as e:  # noqa: BLE001
+            # Новый случайный каталог, атомарная замена только после SHA.
+            with tempfile.TemporaryDirectory(dir=models) as work:
+                tmp = Path(work) / "model"
+                packed = Path(work) / "model.gz"
+                req = urllib.request.Request(tmpl.format(out_name), headers={"User-Agent": "nata-tinyasr/1"})
+                say(f"Скачиваю {out_name}.gz…")
+                with urllib.request.urlopen(req, timeout=120) as r, packed.open("wb") as f:
+                    got = 0
+                    for chunk in iter(lambda: r.read(1 << 20), b""):
+                        got += len(chunk)
+                        if got > size + (1 << 20):
+                            raise ValueError("превышен размер архива")
+                        f.write(chunk)
+                n = 0
+                h = hashlib.sha256()
+                with gzip.open(packed, "rb") as g, tmp.open("wb") as f:
+                    for chunk in iter(lambda: g.read(1 << 20), b""):
+                        n += len(chunk)
+                        if n > size:
+                            raise ValueError("превышен размер модели")
+                        h.update(chunk)
+                        f.write(chunk)
+                if n != size or h.hexdigest() != digest:
+                    raise ValueError("модель не совпадает с закреплёнными размером и SHA-256")
+                tmp.chmod(0o600)
+                os.replace(tmp, out)
+                say(f"Модель проверена: {out}")
+                return
+        except (OSError, EOFError, ValueError) as e:
             last_err = e
-            for p in (gz, tmp):
-                p.unlink(missing_ok=True)
-            say(f"  не вышло ({type(e).__name__}: {str(e)[:100]}), пробую зеркало…")
-    raise RuntimeError(f"Не удалось скачать {gz_name}: {last_err}")
+            say(f"Источник не подошёл: {e}")
+    raise RuntimeError(f"Не удалось подтвердить {out_name}: {last_err}")
 
 
 def install_server_script(data: Path):
@@ -204,8 +217,8 @@ def cmd_install(data: Path, port: int, no_service: bool):
     data.mkdir(parents=True, exist_ok=True)
     install_server_script(data)
     fetch_source(data)
-    for out, minsz in MODELS:
-        download_one(data, out, minsz)
+    for out, size, sha in MODELS:
+        download_one(data, out, size, sha)
     say("Установка файлов завершена.")
     if no_service:
         say(f"Запуск вручную: TINYASR_PORT={port} python3 {data / 'tinyasr_stt.py'}")
@@ -228,14 +241,23 @@ def cmd_install(data: Path, port: int, no_service: bool):
 
 
 def cmd_uninstall(data: Path):
-    if shutil.which("systemctl"):
-        subprocess.run(["systemctl", "--user", "disable", "--now", UNIT_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # --data-dir может быть каталогом пользователя. Здесь нет рекурсивного
+    # удаления: обновлённые пользователем файлы и веса остаются на диске.
     up = unit_path()
-    up.unlink(missing_ok=True)
-    if data.exists():
-        shutil.rmtree(data)
-    say("TinyASR удалён (служба остановлена, файлы удалены). Конфиг Nata не менялся.")
+    if up.exists() or up.is_symlink():
+        if up.is_symlink() or not up.is_file():
+            raise RuntimeError("Нестандартный unit: отказ от автоматического удаления.")
+        lines = up.read_text().splitlines()
+        if ("Documentation=https://github.com/PHONE1X/nata" not in lines or
+                f"WorkingDirectory={data}" not in lines):
+            raise RuntimeError("Unit не совпадает с этой установкой. Служба и файлы не изменены.")
+        if not shutil.which("systemctl"):
+            raise RuntimeError("systemctl не найден: unit не удалён.")
+        run_quiet(["systemctl", "--user", "disable", "--now", UNIT_NAME], timeout=60)
+        up.unlink()
+        run_quiet(["systemctl", "--user", "daemon-reload"], timeout=60)
+    say(f"Удаление службы завершено. Каталог {data} оставлен без изменений; "
+        "если модели не нужны, просмотрите каталог и удалите их вручную.")
 
 
 def main():

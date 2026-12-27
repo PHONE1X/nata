@@ -100,7 +100,9 @@ fn server(page: &gtk::Box, name: &str, port: u16, current: &str) {
     let label = out.clone();
     b.connect_clicked(move |b| ui::job(b, &label, move || runtime::health(port)));
 
-    let full = format!("{host}{}", local_tail(current).unwrap_or(""));
+    let tail = local_tail(current).filter(|s| !s.is_empty() && *s != "/")
+        .unwrap_or("/v1/audio/transcriptions");
+    let full = format!("{host}{tail}");
     let url = ui::entry(&g, "CLOUD_URL (точный адрес сервера)", &full);
     ui::note(&g, "Сохраняется только CLOUD_URL. Путь указан явно: не подставляем /v1 или иной маршрут автоматически. Проверка /health не подтверждает совместимость распознавания. Движок вашей версии должен сам поддерживать этот адрес; сохранение не включает службу и не меняет STT.");
     let consent = gtk::CheckButton::with_label("Подтверждаю адрес и понимаю ограничения");
@@ -220,8 +222,11 @@ fn local_whisper(page: &gtk::Box, stt: &str) {
     }
     let label = out.clone();
     switch.connect_clicked(move |b| {
-        let value = kv("STT", "local");
-        ui::job(b, &label, move || ui::save(vec![value]));
+        // Legacy Fish interprets a loopback URL before STT. Selecting whisper
+        // must retire the old server URL; STT=local prevents cloud requests.
+        ui::job(b, &label, move || ui::save(vec![
+            kv("STT", "local"), kv("CLOUD_URL", OFFICIAL_URL), kv("LOCAL_STT", "on"),
+        ]));
     });
 }
 

@@ -55,14 +55,14 @@ python3 install.py
 
 ### 2. Настройка в один клик
 
-Открой **Nata** из меню или `~/.local/bin/whisper-dictate-gui` → «Обзор» → **«Установить локальный TinyASR и настроить всё (1 клик)»**.
+Открой **Nata** из меню или `~/.local/bin/whisper-dictate-gui` → «Обзор» → **«Установить TinyASR и включить полностью локальную диктовку»**.
 
 Кнопка:
 1. скачает исходники TinyASR (закреплённый коммит, ~3 МБ sparse) и русскую модель (~40 МБ);
 2. соберёт `libtinyasr.so` (нужны `rust/cargo`, `git`, `ffmpeg`, `base-devel`);
 3. поставит и запустит пользовательский сервис `tinyasr-stt.service` на `127.0.0.1:19002`;
 4. выберет TinyASR для распознавания;
-5. включит чистку: Gemini — если найден ключ Google, иначе локальные правила;
+5. сохранит локальные правила, если они уже выбраны; иначе отключит чистку. Gemini включается отдельно;
 6. по желанию привяжет `SUPER+U`.
 
 То же из терминала:
@@ -70,7 +70,7 @@ python3 install.py
 ```bash
 whisper-dictate-setup tinyasr install      # установить и запустить локальный TinyASR
 whisper-dictate-setup tinyasr status
-whisper-dictate-setup tinyasr uninstall    # остановить и удалить
+whisper-dictate-setup tinyasr uninstall    # удалить службу; каталог с весами не удаляется
 ```
 
 Ключи не обязательны для локального TinyASR. Если хочется Gemini-чистку или облачный STT без локального сервера — в GUI на страницах «API-ключи» / «Чистка текста» есть кнопки-ссылки:
@@ -120,7 +120,7 @@ wl-copy + ydotool Ctrl+V в целевое окно (Hyprland возвращае
 
 - Свои правила: `~/.config/whisper-dictate/polish-rules.tsv` — строки `что_заменить<TAB>на_что`, можно `/регулярка/`.
 - Автоправила: `~/.config/whisper-dictate/polish-rules-auto.tsv` — их пишет `lib/polish-learn.py`.
-- Обучение: `POLISH_LEARN=on` — при успешной чистке Gemini пара «сырой → чистый» сохраняется в `~/.local/state/dictate/polish-pairs.jsonl` (0600, это текст диктовок). Раз в `POLISH_LEARN_EVERY` пар (по умолчанию 6) Gemini предлагает короткие замены, они проверяются по реальным парам и дописываются в автоправила. При `POLISH_AUTO_SWITCH=on` и достижении `POLISH_LEARN_TARGET` правил (по умолчанию 12) `POLISH` автоматически становится `rules`, и Gemini перестаёт вызываться.
+- Обучение: `POLISH_LEARN=on` — при успешной чистке Gemini пара «сырой → чистый» сохраняется в `~/.local/state/dictate/polish-pairs.jsonl` (0600, это текст диктовок). Раз в `POLISH_LEARN_EVERY` пар (по умолчанию 6) Gemini предлагает короткие замены, они проверяются по реальным парам и дописываются в автоправила. При `POLISH_AUTO_SWITCH=on` и достижении `POLISH_LEARN_TARGET` правил (по умолчанию 15) `POLISH` автоматически становится `rules`, и Gemini перестаёт вызываться.
 - Ручной сбор: `whisper-dictate --learn-rules` или кнопка в GUI.
 - В GUI на странице «Чистка текста» видно: текущий режим, включено ли обучение/автопереключение, сколько накоплено/разобрано пар и сколько правил.
 
@@ -156,12 +156,14 @@ Rust-GUI (`gui-rs`, GTK4 + libadwaita), 7 разделов:
 | `RECORD_TARGET` / `RECORD_FALLBACK_TARGET` | Источник PipeWire и запасной вход |
 | `WHISPER_FILTER` | ffmpeg-фильтр звука перед STT |
 | `STT_QUIET_MEAN` / `STT_QUIET_TARGET` / `STT_QUIET_MAX_GAIN` | Подъём тихого голоса (по умолчанию −34 → −3 дБ, до +30 дБ) |
-| `CLOUD_CHUNK_SECONDS` | Размер куска для STT (60 с) |
+| `CLOUD_CHUNK_SECONDS` | Размер куска для серверного STT (без активной строки — 15 с; можно задать 60) |
 | `POLISH` | `on` (Gemini) / `rules` / `off` |
 | `POLISH_MODEL`, `POLISH_KEY_FILE`, `POLISH_TIMEOUT`, `POLISH_URL` | Параметры Gemini |
 | `POLISH_RULES_FILE`, `POLISH_RULES_AUTO_FILE` | Файлы ручных и автоматических правил |
 | `POLISH_LEARN`, `POLISH_LEARN_EVERY`, `POLISH_LEARN_TARGET`, `POLISH_AUTO_SWITCH` | Обучение правил через Gemini и автопереключение |
 | `LOCAL_STT` | Резервный локальный whisper.cpp (`on`/`off`) |
+
+Для loopback-распознавания HTTP-заголовок Authorization не используется, прокси и резервный сетевой провайдер не вызываются. Пользовательские внешние STT-серверы требуют HTTPS и явного доверия владельцу endpoint.
 
 Секреты в `dictate.conf` не хранятся. Ключи ищутся в `OPENROUTER_API_KEY` / `GEMINI_API_KEY`, `~/.config/whisper-dictate/secrets.env` (0600), libsecret. Ключ Gemini для чистки также читается из `POLISH_KEY_FILE` (по умолчанию `~/.config/opencode/keys/google-aistudio.key`).
 
@@ -191,7 +193,7 @@ whisper-dictate-gui [--version|--help]
 
 ## Приватность и данные
 
-- **Аудио и текст** по умолчанию остаются на ПК: TinyASR/GigaAM/whisper работают локально, правила чистки — локально.
+- **В полностью локальном профиле** аудио и текст остаются на ПК: TinyASR/GigaAM/whisper работают локально, правила чистки — локально.
 - **В облако уходит только то, что включено явно:** при `POLISH=on` — текст на Google Gemini; при облачном STT — аудио на OpenRouter/выбранный сервер; при обучении — накопленные текстовые пары отправляются в Gemini для выделения правил.
 - Пары для обучения лежат в `~/.local/state/dictate/polish-pairs.jsonl` с правами 0600; их можно удалить в любой момент (или выключить `POLISH_LEARN`).
 - Ключи не выводятся в GUI, логах и аргументах команд.

@@ -419,7 +419,7 @@ switch "$cmd"
             echo "Ключ openrouter не найден в кейринге."
             return 1
         end
-        set -l resp (curl -s --max-time 15 -H "Authorization: Bearer $key" https://openrouter.ai/api/v1/credits)
+        set -l resp (printf 'Authorization: Bearer %s\n' "$key" | curl -q -s --max-time 15 -H @- https://openrouter.ai/api/v1/credits)
         set -l total (printf '%s' "$resp" | jq -r '.data.total_credits // empty' 2>/dev/null)
         if test -z "$total"
             echo "OpenRouter не ответил: "(printf '%s' "$resp" | head -c 200)
@@ -501,7 +501,7 @@ switch "$cmd"
             set -l attempt 1
             set -l resp ""
             while test $attempt -le 6
-                set resp (curl -s --max-time 15 "$url" -H "$auth_header" | string collect)
+                set resp (printf '%s\n' "$auth_header" | curl -q -s --max-time 15 "$url" -H @- | string collect)
                 if echo "$resp" | jq -e "$probe" >/dev/null 2>&1
                     printf '%s' "$resp"
                     return 0
@@ -642,9 +642,9 @@ switch "$cmd"
         # исправен. Разворачиваем в то же, что выберет сам пайплайн.
         set -l auto_note ""
         if test "$model" = __auto__
-            set -l listed (curl -s --max-time 10 \
+            set -l listed (printf 'x-goog-api-key: %s\n' "$key" | curl -q -s --max-time 10 \
                 "https://generativelanguage.googleapis.com/v1beta/models" \
-                -H "x-goog-api-key: $key" \
+                -H @- \
                 | jq -r '.models[]? | select(.supportedGenerationMethods[]? == "generateContent") | .name | sub("^models/"; "")' 2>/dev/null)
             set model ""
             if test -n "$listed"
@@ -673,9 +673,9 @@ switch "$cmd"
         set -l text ""
         set -l attempt 1
         while test $attempt -le 4
-            set resp (curl -s --max-time 8 \
+            set resp (printf 'x-goog-api-key: %s\n' "$key" | curl -q -s --max-time 8 \
                 "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent" \
-                -H "x-goog-api-key: $key" \
+                -H @- \
                 -H "Content-Type: application/json" \
                 -X POST \
                 -d '{"contents":[{"parts":[{"text":"Reply with the single word: OK"}]}]}' | string collect)
@@ -719,8 +719,8 @@ switch "$cmd"
         # /auth/key — штатный способ OpenRouter проверить ключ без траты
         # токенов на реальный запрос к модели: возвращает метаданные ключа
         # (лимиты, is_free_tier) при успехе, ошибку — при неверном ключе.
-        set -l resp (curl -s --max-time 10 "https://openrouter.ai/api/v1/auth/key" \
-            -H "Authorization: Bearer $key" | string collect)
+        set -l resp (printf 'Authorization: Bearer %s\n' "$key" | curl -q -s --max-time 10 "https://openrouter.ai/api/v1/auth/key" \
+            -H @- | string collect)
 
         set -l label (echo "$resp" | jq -r '.data.label // empty' 2>/dev/null)
         if test -n "$label"

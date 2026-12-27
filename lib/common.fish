@@ -70,8 +70,12 @@ function wd_secrets_json
     test -n "$kr"; or set kr '{}'
     set -l or_k (wd_pick_secret OPENROUTER_API_KEY)
     set -l gm_k (wd_pick_secret GEMINI_API_KEY)
-    env WD_KR="$kr" WD_OR="$or_k" WD_GM="$gm_k" \
-        WD_STT=(wd_conf STT) WD_GMODEL=(wd_conf GEMINI_MODEL) \
+    # Export directly from fish; do not put credentials into external env(1)'s argv.
+    set -lx WD_KR "$kr"
+    set -lx WD_OR "$or_k"
+    set -lx WD_GM "$gm_k"
+    set -lx WD_STT (wd_conf STT)
+    set -lx WD_GMODEL (wd_conf GEMINI_MODEL)
         jq -nc '
         (env.WD_KR | fromjson? // {}) as $kr
         | $kr
@@ -96,4 +100,9 @@ end
 function wd_version
     set -l v (cat $WD_LIBDIR/VERSION 2>/dev/null)
     test -n "$v[1]"; and echo $v[1]; or echo unknown
+end
+
+# Точный loopback origin. Внешним URL без TLS диктовку не доверяем.
+function wd_is_loopback_stt --argument-names url
+    string match -qr '^http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}(?:/[a-zA-Z0-9._~/-]*)?$' -- "$url"
 end
