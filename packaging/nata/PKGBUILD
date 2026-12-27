@@ -4,12 +4,12 @@
 pkgname=nata
 pkgver=0.1.0
 pkgrel=7
-pkgdesc='Nata: Russian voice dictation for Wayland (whisper.cpp, optional cloud STT, GTK setup, Quickshell widget)'
+pkgdesc='Nata: Russian voice dictation for Wayland (local TinyASR/GigaAM, Gemini/rules polish, Rust GUI)'
 arch=(any)
 url='https://github.com/PHONE1X/nata'
 license=(MIT)
-depends=(fish jq python python-gobject gtk4 libsecret util-linux curl ffmpeg pipewire wl-clipboard libnotify ydotool whisper-cpp ggml-vulkan)
-makedepends=()
+depends=(fish jq python gtk4 libadwaita libsecret util-linux curl ffmpeg pipewire wl-clipboard libnotify ydotool whisper-cpp ggml-vulkan)
+makedepends=(rust)
 optdepends=('fzf: terminal setup menu (whisper-dictate-setup --tui)'
             'quickshell: standalone widget and Quickshell integration'
             'rust: сборка локального TinyASR (кнопка в GUI / whisper-dictate-setup tinyasr install)'
@@ -18,11 +18,16 @@ backup=(etc/whisper-dictate/dictate.conf)
 install=nata.install
 _src="$startdir/../.."
 
+build() {
+  cd "$_src/gui-rs"
+  cargo build --release --locked
+}
+
 package() {
   cd "$_src"
   install -Dm755 bin/whisper-dictate       "$pkgdir/usr/bin/whisper-dictate"
   install -Dm755 bin/whisper-dictate-setup "$pkgdir/usr/bin/whisper-dictate-setup"
-  install -Dm755 bin/whisper-dictate-gui   "$pkgdir/usr/bin/whisper-dictate-gui"
+  install -Dm755 "$_src/gui-rs/target/release/whisper-dictate-gui" "$pkgdir/usr/bin/whisper-dictate-gui"
 
   local f
   for f in lib/*.fish lib/*.py lib/VERSION; do

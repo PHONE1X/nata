@@ -1,145 +1,260 @@
 # Nata
 
-> **Ветка `no-translate`** — версия без перевода (RU→EN и любой другой) и без
-> режима текста с эмодзи: распознанный русский текст вставляется как есть.
-> Установка одной командой:
->
-> ```bash
-> curl -fsSL https://raw.githubusercontent.com/PHONE1X/nata/no-translate/install.sh | bash
-> ```
->
-> Обычная версия с переводом и эмоциями — ветка `master`:
-> `NATA_BRANCH=master bash install.sh` или тот же `curl` с `master` в пути.
+**Голосовая диктовка для Linux / Wayland.** Нажал `SUPER + U` — говоришь, нажал ещё раз — текст вставляется в активное окно. Работает полностью локально: от записи звука до распознавания и чистки текста. Ключи и интернет нужны только для необязательных облачных режимов.
 
-Голосовая диктовка для Linux (Wayland). Команды и конфиг по-прежнему называются `whisper-dictate`. Нажал горячую клавишу, говоришь, нажал её ещё раз — распознанный текст вставляется в активное окно.
+Ветка **`no-translate`** — актуальная версия без перевода и без «эмоциональных» режимов: распознанный русский текст вставляется как есть. В `master` лежит старая версия с переводом/эмодзи.
 
-![Главное меню настройки](docs/screenshots/setup-main.png)
-![Выбор распознавания речи](docs/screenshots/setup-stt.png)
+---
+
+## Возможности
+
+- **Быстрый локальный STT — TinyASR (рекомендуется).** Модель ~35 МБ, 6 потоков CPU, ~20–70× реального времени на обычной диктовке. Ставится одной кнопкой из GUI или командой, без ключей и без сети после скачивания.
+- **GigaAM v3 (опционально).** Если локальный сервер GigaAM уже поднят на `127.0.0.1:19001`, Nata умеет ходить и в него — качество на разговорной речи выше, скорость ниже.
+- **Любой OpenAI-совместимый `/v1/audio/transcriptions`.** `CLOUD_URL` в конфиге можно направить на свой сервер.
+- **Облачный fallback.** OpenRouter `openai/gpt-4o-mini-transcribe` (или другая модель) — если локального сервера нет.
+- **Чистка расшифровки:**
+  - `POLISH=on` — Gemini 3.1 Flash Lite (облако, ссылка на ключ прямо в GUI);
+  - `POLISH=rules` — локальные правила: без сети и LLM, ~0.02 с (филлеры, повторы, пробелы, регистр + свои замены в TSV);
+  - `POLISH=off` — сырой текст как есть.
+- **Обучение правил через Gemini.** Пока включён Gemini, пары «сырой → чистый» копятся локально; раз в N пар Gemini предлагает короткие замены, они проверяются и попадают в автоправила. Набрав порог правил, Nata сама переключается на `POLISH=rules` и перестаёт вызывать Gemini.
+- **Новый GUI на Rust (GTK4 + libadwaita):** 7 разделов, тёмная тема, статус чистки/обучения, ссылки на получение ключей, одна кнопка «Установить локальный TinyASR и настроить всё».
+- **Hyprland:** возврат фокуса в окно, из которого начали диктовку; привязка `SUPER+U` из GUI. Работает и на других Wayland-окружениях (KDE, GNOME).
+- **Quickshell (опционально):** интеграция в bar ii или отдельный виджет.
+
+---
+
+## Быстрый старт
+
+### 1. Установка Nata
+
+Arch / CachyOS (одной командой, собирает пакет через `makepkg`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/PHONE1X/nata/no-translate/install.sh | bash
+```
+
+Или из клона репозитория:
+
+```bash
+git clone --branch no-translate https://github.com/PHONE1X/nata.git
+cd nata
+cd packaging/nata && makepkg -si && cd ../..
+python3 gui-rs/install.py   # Rust-GUI в ~/.local/bin/whisper-dictate-gui (без sudo)
+```
+
+Можно собрать GUI отдельно:
+
+```bash
+cd gui-rs
+cargo build --release --locked
+cargo test --release --locked
+python3 install.py
+```
+
+Откат установки GUI печатает сам `install.py` (команда `--rollback <каталог>`).
+
+### 2. Настройка в один клик
+
+Открой **Nata** из меню или `~/.local/bin/whisper-dictate-gui` → «Обзор» → **«Установить локальный TinyASR и настроить всё (1 клик)»**.
+
+Кнопка:
+1. скачает исходники TinyASR (закреплённый коммит, ~3 МБ sparse) и русскую модель (~40 МБ);
+2. соберёт `libtinyasr.so` (нужны `rust/cargo`, `git`, `ffmpeg`, `base-devel`);
+3. поставит и запустит пользовательский сервис `tinyasr-stt.service` на `127.0.0.1:19002`;
+4. выберет TinyASR для распознавания;
+5. включит чистку: Gemini — если найден ключ Google, иначе локальные правила;
+6. по желанию привяжет `SUPER+U`.
+
+То же из терминала:
+
+```bash
+whisper-dictate-setup tinyasr install      # установить и запустить локальный TinyASR
+whisper-dictate-setup tinyasr status
+whisper-dictate-setup tinyasr uninstall    # остановить и удалить
+```
+
+Ключи не обязательны для локального TinyASR. Если хочется Gemini-чистку или облачный STT без локального сервера — в GUI на страницах «API-ключи» / «Чистка текста» есть кнопки-ссылки:
+
+- OpenRouter — <https://openrouter.ai/settings/keys>
+- Google AI Studio (Gemini) — <https://aistudio.google.com/apikey>
+
+---
 
 ## Как это работает
 
-1. **Запись.** Первый запуск `whisper-dictate` (по умолчанию горячая клавиша `SUPER + U`) начинает запись с микрофона через PipeWire (`pw-record`, 16 кГц, моно). Второй запуск останавливает её.
-2. **Разбиение.** Длинная запись режется на куски по `CHUNK_SECONDS` (по умолчанию 120 с), чтобы каждый кусок распознавался отдельно.
-3. **Распознавание (STT).** Каждый кусок идёт либо в облако (OpenRouter, Gemini), либо в локальный `whisper-cli` (whisper.cpp). Если облако недоступно или вернуло ошибку, кусок распознаётся локально.
-4. **Вставка.** Текст кладётся в буфер обмена (`wl-copy`) и вставляется в окно через `ydotool` (Ctrl+V).
+```
+SUPER+U (pw-record, 16 кГц моно, сырой USB-микрофон)
+        │
+        ▼
+Nata (whisper-dictate): усиливает тихий голос, режет на куски, шлёт FLAC
+        │
+        ├── TinyASR  :19002  (локально, Rust + INT4 модель, 0.6 с паддинг)
+        ├── GigaAM   :19001  (локально, если установлен отдельно)
+        ├── OpenRouter / whisper.cpp (резерв / облако)
+        ▼
+Чистка текста:  Gemini (POLISH=on)  |  локальные правила (POLISH=rules)  |  без чистки (POLISH=off)
+        │       при POLISH_LEARN=on пары копятся → Gemini учит правила → автопереход на rules
+        ▼
+wl-copy + ydotool Ctrl+V в целевое окно (Hyprland возвращает фокус)
+```
 
-На Hyprland скрипт дополнительно запоминает окно, из которого начали диктовать, и возвращает фокус туда перед вставкой. На других окружениях текст вставляется в то окно, которое активно в момент вставки.
+Подробнее об архитектуре, файлах и потоках данных — в [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Приватность
+### Локальный TinyASR
 
-По умолчанию распознавание **полностью локальное**: аудио не покидает компьютер. Облако включается явно (`STT=openrouter` или `STT=gemini`) и требует API-ключа.
+- Установщик: `lib/tinyasr_install.py`, сервер: `lib/tinyasr_stt.py`.
+- Файлы: `~/.local/share/whisper-dictate/tinyasr/{libtinyasr.so, models/, upstream/, tinyasr_stt.py}`.
+- Сервис: `~/.config/systemd/user/tinyasr-stt.service`, порт `127.0.0.1:19002`, память ~70 МБ, загрузка ~0.2 с.
+- Модель: `en-ru-uk.tzf` из upstream `dkaraush/tinyasr` (GPL-3.0, коммит закреплён в установщике), лицензия скачиваемого кода/модели — GPL-3.0; сам репозиторий Nata распространяется под MIT.
+- Перед распознаванием сервер добавляет 0.6 с тишины в начало — без этого TinyASR иногда срезает первое слово.
+- Нужные пакеты для сборки: Arch/CachyOS `sudo pacman -S --needed rust git base-devel ffmpeg`, Debian/Ubuntu `sudo apt install rustc cargo git build-essential ffmpeg`.
+- Проверка: `curl http://127.0.0.1:19002/health`, лог: `journalctl --user -u tinyasr-stt -n 30`.
+
+### Чистка текста и обучение правилам
+
+| Режим | Как включить | Что делает |
+|---|---|---|
+| Gemini | `POLISH=on` | Пунктуация, регистр, филлеры, явные ошибки STT; ~1.2–1.6 с, облако |
+| Правила | `POLISH=rules` | Офлайн ~0.02 с: филлеры, повторы, пробелы, регистр + свои замены |
+| Выкл | `POLISH=off` | Текст TinyASR как есть (пунктуация/регистр у него уже есть) |
+
+- Свои правила: `~/.config/whisper-dictate/polish-rules.tsv` — строки `что_заменить<TAB>на_что`, можно `/регулярка/`.
+- Автоправила: `~/.config/whisper-dictate/polish-rules-auto.tsv` — их пишет `lib/polish-learn.py`.
+- Обучение: `POLISH_LEARN=on` — при успешной чистке Gemini пара «сырой → чистый» сохраняется в `~/.local/state/dictate/polish-pairs.jsonl` (0600, это текст диктовок). Раз в `POLISH_LEARN_EVERY` пар (по умолчанию 6) Gemini предлагает короткие замены, они проверяются по реальным парам и дописываются в автоправила. При `POLISH_AUTO_SWITCH=on` и достижении `POLISH_LEARN_TARGET` правил (по умолчанию 12) `POLISH` автоматически становится `rules`, и Gemini перестаёт вызываться.
+- Ручной сбор: `whisper-dictate --learn-rules` или кнопка в GUI.
+- В GUI на странице «Чистка текста» видно: текущий режим, включено ли обучение/автопереключение, сколько накоплено/разобрано пар и сколько правил.
+
+---
+
+## GUI
+
+Rust-GUI (`gui-rs`, GTK4 + libadwaita), 7 разделов:
+
+1. **Обзор** — последний запуск, быстрая настройка в один клик, ссылки на ключи, автонастройка.
+2. **Распознавание** — статус и запуск/остановка GigaAM и TinyASR, `/health`, выбор `CLOUD_URL`, установка TinyASR с нуля, whisper.cpp, OpenRouter.
+3. **Звук** — источник PipeWire, резервный вход, усиление тихого голоса, фильтр.
+4. **Чистка текста** — статус чистки/обучения, режим Gemini / правила / выкл, правила и автоправила, параметры Gemini, обучение правил.
+5. **API-ключи** — OpenRouter и Google AI Studio, ключ вводится скрытым полем и не попадает в argv/конфиг; ссылки на получение ключей.
+6. **Горячая клавиша** — проверка/привязка/снятие `SUPER+U` для Hyprland.
+7. **Проверка** — самопроверка установки, хвост лога, статус Quickshell.
+
+Установка GUI: `cd gui-rs && cargo build --release --locked && python3 install.py`.
+Исходники и заметки разработчика — в [gui-rs/README.md](gui-rs/README.md).
+
+---
+
+## Конфигурация
+
+Приоритет: `DICTATE_<КЛЮЧ>` в окружении > `~/.config/whisper-dictate/dictate.conf` > `/etc/whisper-dictate/dictate.conf` > значение по умолчанию.
+
+Основные ключи `dictate.conf`:
+
+| Ключ | Назначение |
+|---|---|
+| `CLOUD_URL` | Адрес `/v1/audio/transcriptions`: `http://127.0.0.1:19002/...` (TinyASR), `:19001` (GigaAM), OpenRouter и др. |
+| `STT` | `openrouter:<модель>`, `local` или облачная метка; для loopback-сервера ключ OpenRouter не нужен |
+| `RECORD_TARGET` / `RECORD_FALLBACK_TARGET` | Источник PipeWire и запасной вход |
+| `WHISPER_FILTER` | ffmpeg-фильтр звука перед STT |
+| `STT_QUIET_MEAN` / `STT_QUIET_TARGET` / `STT_QUIET_MAX_GAIN` | Подъём тихого голоса (по умолчанию −34 → −3 дБ, до +30 дБ) |
+| `CLOUD_CHUNK_SECONDS` | Размер куска для STT (60 с) |
+| `POLISH` | `on` (Gemini) / `rules` / `off` |
+| `POLISH_MODEL`, `POLISH_KEY_FILE`, `POLISH_TIMEOUT`, `POLISH_URL` | Параметры Gemini |
+| `POLISH_RULES_FILE`, `POLISH_RULES_AUTO_FILE` | Файлы ручных и автоматических правил |
+| `POLISH_LEARN`, `POLISH_LEARN_EVERY`, `POLISH_LEARN_TARGET`, `POLISH_AUTO_SWITCH` | Обучение правил через Gemini и автопереключение |
+| `LOCAL_STT` | Резервный локальный whisper.cpp (`on`/`off`) |
+
+Секреты в `dictate.conf` не хранятся. Ключи ищутся в `OPENROUTER_API_KEY` / `GEMINI_API_KEY`, `~/.config/whisper-dictate/secrets.env` (0600), libsecret. Ключ Gemini для чистки также читается из `POLISH_KEY_FILE` (по умолчанию `~/.config/opencode/keys/google-aistudio.key`).
+
+---
+
+## Команды
+
+```bash
+whisper-dictate                        # старт/стоп записи (или бинд SUPER+U)
+whisper-dictate --learn-rules          # собрать правила чистки из накопленных пар
+whisper-dictate --retry-failed         # повторить нераспознанные записи
+whisper-dictate-setup tinyasr install|status|uninstall
+whisper-dictate-setup status|test [--full]
+whisper-dictate-setup last
+whisper-dictate-setup key openrouter|gemini     # значение со stdin
+whisper-dictate-setup keys --list
+whisper-dictate-setup conf KEY [VALUE]
+whisper-dictate-setup bind status|apply --key "SUPER + U"|remove
+whisper-dictate-setup auto local|cloud
+whisper-dictate-setup whisper-models status|download NAME
+whisper-dictate-setup accel status|install vulkan|hip|cuda
+whisper-dictate-setup qs ii|standalone status|install|remove
+whisper-dictate-gui [--version|--help]
+```
+
+---
+
+## Приватность и данные
+
+- **Аудио и текст** по умолчанию остаются на ПК: TinyASR/GigaAM/whisper работают локально, правила чистки — локально.
+- **В облако уходит только то, что включено явно:** при `POLISH=on` — текст на Google Gemini; при облачном STT — аудио на OpenRouter/выбранный сервер; при обучении — накопленные текстовые пары отправляются в Gemini для выделения правил.
+- Пары для обучения лежат в `~/.local/state/dictate/polish-pairs.jsonl` с правами 0600; их можно удалить в любой момент (или выключить `POLISH_LEARN`).
+- Ключи не выводятся в GUI, логах и аргументах команд.
+
+---
 
 ## Требования
 
-- Wayland с `wl-clipboard`, `ydotool` (запущен `ydotoold`), PipeWire (`pw-record`), `ffmpeg`, `jq`, `fish`, `libsecret` (`secret-tool`), `libnotify`, `curl`.
-- Для локального распознавания нужны `whisper-cpp` (`whisper-cli`, ставится из репозитория как зависимость пакета) и модели `ggml-*.bin`, которые уже лежат на диске. Модели whisper не скачиваются.
-- Распознавание идёт на видеокарте через `ggml-vulkan` (зависимость пакета; AMD/Intel/NVIDIA). Без GPU whisper работает на процессоре, но в разы медленнее: `whisper-dictate --test` об этом предупредит.
-- Для GUI-настройки: `python-gobject` и `gtk4` (ставятся как зависимости пакета). Для TUI в терминале: `fzf`. Без него работает CLI.
+- Wayland: `wl-clipboard`, `ydotool` (запущен `ydotoold`), PipeWire (`pw-record`), `ffmpeg`, `jq`, `fish`, `curl`, `libnotify`, `libsecret`.
+- GUI: GTK4 ≥ 4.6, libadwaita ≥ 1.2, Rust/cargo (сейчас собрано на rustc 1.100, gtk4 0.9.7, libadwaita 0.7.2).
+- Локальный TinyASR: `rust/cargo`, `git`, `ffmpeg`, `base-devel` (gcc), ~100 МБ на диске, ~70 МБ RAM.
+- Локальный whisper.cpp (опционально): `whisper-cpp`, `ggml-vulkan`, модели ggml.
 
-Привязки к окружению нет: основной сценарий работает на Hyprland, KDE Plasma, GNOME и других Wayland-окружениях. Quickshell не нужен.
+---
 
-## Установка
-
-Одной командой (клонирует репозиторий и собирает пакет `nata` через `makepkg -si`):
+## Структура репозитория
 
 ```
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/PHONE1X/nata/master/install.sh)"
+bin/        whisper-dictate (запись/очередь/вставка), whisper-dictate-setup (CLI),
+            whisper-dictate-gui (старый Python GUI, для совместимости)
+gui-rs/     новый Rust GUI (GTK4/libadwaita): Cargo.toml, src/, install.py, тесты
+lib/        fish- и python-модули: common/setup-core, dictate-split, engines,
+            polish-rules.py, polish-learn.py,
+            tinyasr_stt.py, tinyasr_install.py, qs-integrate, ...
+etc/        системный dictate.conf с примерами настроек
+share/      desktop-файлы, шаблон secrets.env, виджеты Quickshell
+packaging/  PKGBUILD для nata
+tests/      tests/run.fish + tests/cloud (песочница Nata без экрана/облака)
+docs/       ARCHITECTURE.md, старые скриншоты
 ```
 
-Или вручную из клона:
+---
 
-```
-git clone https://github.com/PHONE1X/nata && cd nata/packaging/nata && makepkg -si
-```
+## Разработка и проверка
 
-Публикация в AUR пока не сделана; когда появится, пакет будет ставиться через `paru -S nata`.
-
-Установка раскладывает:
-
-- `/usr/bin/whisper-dictate`, `/usr/bin/whisper-dictate-setup`, `/usr/bin/whisper-dictate-gui`;
-- `/usr/lib/whisper-dictate/` (библиотеки и заготовки интеграции Quickshell);
-- `/etc/whisper-dictate/dictate.conf` (системный конфиг);
-- `/usr/share/whisper-dictate/secrets.env.example`;
-- `.desktop`-файлы в `/usr/share/applications/`.
-
-После установки запустите `whisper-dictate-gui` (или `whisper-dictate-setup`).
-
-## Настройка
-
-Окно настройки (`whisper-dictate-gui`) — основной способ. Все разделы в одном окне:
-
-- **Автонастройка** — кнопка в шапке окна, работает с любой страницы. Nata определяет видеокарту, видеопамять, процессор и ОЗУ и спрашивает одно: локально или в облаке. Локально — ставит нужный ускоритель, качает подходящую модель whisper и VAD. В облаке — спрашивает ключ OpenRouter, модель распознавания выбирает сама из живого списка OpenRouter, локальную модель качает про запас. То же из терминала: `whisper-dictate-setup auto local`.
-- **Последний запуск** (на страницах «Автонастройка» и «Распознавание»): где на самом деле распознавали — в облаке или на этом компьютере, почему облако отказалось (например, не хватает $0.50 на балансе) и сколько заняло. Там же — остаток баланса OpenRouter. Из терминала: `whisper-dictate-setup last`.
-
-- **Распознавание**: облако OpenRouter (выпадающий список всех моделей распознавания с ценой за минуту, или любая модель вручную) либо локально. Ускоритель: Авто / Vulkan / ROCm / CUDA / процессор; недостающий пакет (`ggml-vulkan`, `ggml-hip`, `ggml-cuda`) ставится кнопкой через окно пароля (pkexec). Модели whisper и VAD скачиваются кнопкой «Скачать» в выбранную папку.
-- **API-ключи**: OpenRouter, Gemini. Поле скрытое, ключ уходит в libsecret (или в `secrets.env`, если libsecret недоступен).
-- **Горячая клавиша**: на Hyprland записывает привязку; на других окружениях показывает, где назначить команду `whisper-dictate`.
-- **Quickshell**: кнопки подключения виджета (см. ниже).
-- **Проверка**: самотест установки.
-
-Терминальный вариант: `whisper-dictate-setup --tui` (нужен `fzf`) или `whisper-dictate-setup --cli`.
-
-Прямые команды:
-
-```
-whisper-dictate-setup key openrouter                  # значение со stdin
-whisper-dictate-setup conf MODEL /путь/к/ggml-medium.bin
-whisper-dictate-setup whisper-models status|download ggml-large-v3-turbo.bin
-whisper-dictate-setup accel status|install vulkan|hip|cuda
-whisper-dictate-setup ollama status|install vulkan|rocm|cuda|cpu|pull NAME
-whisper-dictate-setup stt-models [--refresh]          # облачные модели OpenRouter
-whisper-dictate-setup stt-models --best               # модель, которую выбрала бы автонастройка
-whisper-dictate-setup keys --credits                  # остаток баланса OpenRouter
-whisper-dictate-setup last                            # что было в последнем задании
-whisper-dictate-setup bind apply --key "SUPER + U"    # Hyprland
-whisper-dictate-setup qs ii install                   # или: qs standalone install
-whisper-dictate-setup doctor [--fix]
-whisper-dictate --test [--full]                       # самопроверка
-```
-
-## Конфиг и секреты
-
-Приоритет настроек: переменная `DICTATE_<КЛЮЧ>` в окружении > `~/.config/whisper-dictate/dictate.conf` > `/etc/whisper-dictate/dictate.conf` > значение по умолчанию.
-
-Ключи API ищутся в таком порядке: переменные окружения (`OPENROUTER_API_KEY`, `GEMINI_API_KEY`) > `~/.config/whisper-dictate/secrets.env` (права 0600) > libsecret. Ключи, сохранённые раньше под именем `illogical-impulse`, при первой записи копируются в новую запись и продолжают работать.
-
-## Quickshell
-
-Два варианта интеграции, оба подключаются кнопкой в GUI или командой `whisper-dictate-setup qs <ii|standalone> install`. Удаление (`remove`) убирает только то, что добавил модуль.
-
-- **Отдельный виджет** (`standalone`): самостоятельный индикатор записи и очереди. Копируется в `~/.config/quickshell/whisper-dictate/`. Запуск: `qs -c whisper-dictate` (можно добавить в автозапуск Hyprland).
-- **Logical Impulse (ii)**: кнопка диктовки в правой части бара и пункт «Диктовка» в настройках ii. Установщик добавляет блоки между маркерами `// whisper-dictate >>>` и `// whisper-dictate <<<` в `settings.qml`, `modules/common/Persistent.qml` и `modules/ii/bar/BarContent.qml`. Перед записью он проверяет, что нужные места в файлах найдены ровно один раз; если версия ii отличается, ничего не меняется и выводится ошибка. После установки перезапустите Quickshell.
-
-Виджеты написаны по структуре upstream Logical Impulse и в этой среде не запускались: проверьте на своей сессии Quickshell.
-
-## Тесты
-
-```
+```bash
+fish -n bin/whisper-dictate bin/whisper-dictate-setup lib/*.fish
+python3 -m py_compile lib/*.py gui-rs/install.py
+(cd gui-rs && cargo test --release --locked)
 fish tests/run.fish
 ```
 
-Тесты работают в песочнице: заглушки `secret-tool`, `whisper-cli`, `hyprctl` и другие. Реальные ключи, конфиги и записи в кейринг не трогаются.
+Проверка облачного пути без экрана и без реальных ключей:
+`tests/cloud/README.md` (`run.sh`, `scen.sh`, `stub_stt.py`).
 
-## Структура
+---
 
-```
-bin/        whisper-dictate (переключатель записи), whisper-dictate-setup (настройка), whisper-dictate-gui (GTK-окно)
-lib/        общие функции, распознавание, настройка, адаптер окна (wm.fish), qs-integrate.py (интеграция Quickshell)
-etc/        системный dictate.conf
-share/      .desktop-файлы, шаблон secrets.env, виджеты Quickshell (quickshell/ii, quickshell/standalone)
-packaging/  PKGBUILD для nata и whisper.cpp-vulkan
-tests/      песочничные тесты
-docs/       скриншоты
-```
+## Лицензии и благодарности
 
-## Лицензия
+- **Nata** — MIT (`LICENSE`).
+- **TinyASR** — <https://github.com/dkaraush/tinyasr> и веса `TelegramMessenger/TinyASR`, лицензия GPL-3.0. Не входит в репозиторий: установщик скачивает закреплённый коммит и модель во время установки.
+- **GigaAM v3** — Сбер, MIT; отдельный локальный сервер (в репозиторий Nata не входит, подключается через `CLOUD_URL`).
+- **whisper.cpp / ggml** — MIT (Vulkan-сборка в `packaging/whisper.cpp-vulkan`).
+- Модели Gemini / OpenRouter-модели — по условиям соответствующих сервисов.
 
-MIT, см. [LICENSE](LICENSE).
+---
 
-## Локальные правила и обучение через Gemini (28.12.2026)
+## Частые вопросы
 
-`POLISH` = `on` (Gemini) | `off` (без чистки) | `rules` (локальные правила, `lib/polish-rules.py`, файлы `~/.config/whisper-dictate/polish-rules.tsv` и `polish-rules-auto.tsv`). При `POLISH_LEARN=on` и `POLISH=on` пары «сырой → Gemini» копятся в `~/.local/state/dictate/polish-pairs.jsonl`, `lib/polish-learn.py` раз в `POLISH_LEARN_EVERY` пар просит Gemini выделить короткие замены, пишет проверенные в `polish-rules-auto.tsv`; при `POLISH_AUTO_SWITCH=on` и `POLISH_LEARN_TARGET` правилах `POLISH` сам становится `rules`. Ручной запуск: `whisper-dictate --learn-rules`. GUI: `gui-rs` (Rust/GTK4/libadwaita, `~/.local/bin/whisper-dictate-gui`).
+**Это точно локально?** Да, при `CLOUD_URL=http://127.0.0.1:...` и `POLISH=rules` или `off` аудио и текст никуда не уходят. Следи за `POLISH=on` (текст → Gemini) и облачным `CLOUD_URL`.
 
-## Локальный TinyASR v repozitorii (28.12.2026)
+**Нужен ли ключ OpenRouter для локального TinyASR?** Нет, loopback-сервер работает без ключа. Ключ нужен только для облачного STT или Gemini-чистки (у Gemini свой ключ Google AI Studio).
 
-`lib/tinyasr_install.py` + `lib/tinyasr_stt.py`: `whisper-dictate-setup tinyasr install` скачивает закреплённый исходник dkaraush/tinyasr (~3 МБ sparse), собирает `libtinyasr.so`, качает русскую модель en-ru-uk + VAD + tinypar (~40 МБ) в `~/.local/share/whisper-dictate/tinyasr` и ставит/запускает user-юнит `tinyasr-stt.service` на :19002. В Rust GUI: кнопка «Установить локальный TinyASR и настроить всё (1 клик)» на Обзоре и установка на странице Распознавание. Удаление: `whisper-dictate-setup tinyasr uninstall`.
+**Почему GigaAM не ставится из репо?** Его модель заметно тяжелее (~215 МБ) и это отдельный проект. Nata понимает его endpoint `:19001`, если он уже запущен; базовый локальный вариант для всех — TinyASR.
+
+**Почему `whisper-dictate`?** Историческое имя скрипта/конфига. Локальный whisper.cpp остался опциональным резервом (`STT=local`), а не обязательной частью.
