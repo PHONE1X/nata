@@ -1233,6 +1233,7 @@ function dictate_run_worker
         end
 
         dictate_process_job $jobs[1]
+        dictate_stream_abandon (basename $jobs[1] .job)
         # Под тем же локом, под которым воркер удаляет готовые job-файлы.
         flock $JOBS_LOCK rm -f $jobs[1]
         dictate_sync_state
@@ -1866,9 +1867,7 @@ function dictate_transcribe --argument-names wav out seq
 end
 
 function dictate_save_failed --argument-names seq wav spec text
-    if test -f $DICT_DIR/live.pid
-        printf 'fail\n' > $DICT_DIR/stream.clear 2>/dev/null
-    end
+    dictate_stream_abandon "$seq"
     # Задание, которое whisper не осилил даже с повторами. Не выбрасываем
     # ничего: запись остаётся на диске, распознанная часть — в буфере обмена
     # и в файле рядом с ней. Повторить: whisper-dictate --retry-failed
@@ -2041,7 +2040,13 @@ function dictate_process_job --argument-names job
     # вставляем как обычно, никакой разницы для пользователя. Если нет —
     # не дёргаем фокус ради вставки, а откладываем текст до момента, когда
     # пользователь сам туда вернётся (или до таймаута — см. dictate_run_pending_watcher).
-    dictate_stream_finish "$text"
+    dictate_stream_finish "$seq" "$text"
+    if test "$DICTATE_STREAM_APPLIED" != 1; and test -d $DICT_DIR/stream.owner
+        # Предыдущий live-процесс ещё может изменять текст; не пишем поверх.
+        printf '%s' "$text" > $DICT_DIR/stream-final-$seq.txt
+        set -g DICTATE_STREAM_APPLIED 1
+        notify-send "Диктовка: итог сохранён" "Предыдущий стрим не завершён: $DICT_DIR/stream-final-$seq.txt"
+    end
     set -l stream_applied $DICTATE_STREAM_APPLIED
     set -l cur (wd_wm_active_address)
     set -l defer true
@@ -2083,8 +2088,9 @@ function dictate_cancel_recording
     set -l seq (cat $LOCKDIR/seq 2>/dev/null)
     set -l wav (cat $LOCKDIR/wav 2>/dev/null)
     set -l raw_wav (cat $LOCKDIR/raw_wav 2>/dev/null)
-    dictate_stream_stop cancel
+    dictate_stream_stop "$seq" cancel
     dictate_kill_lock
+    dictate_stream_abandon "$seq"
     sleep 0.2
     test -n "$wav"; and rm -f $wav
     if test -z "$raw_wav"; and test -n "$wav"
@@ -2109,6 +2115,7 @@ function dictate_cancel_queue
     test $n -eq 0; and test $rn -eq 0; and return 1
 
     for job in $jobs
+        dictate_stream_abandon (basename $job .job)
         set -l wav (jq -r '.wav // empty' < $job 2>/dev/null)
         test -n "$wav"; and rm -f $wav
         # Нарезанные куски и накопленный текст — часть того же задания,
@@ -2145,18 +2152,55 @@ end
 
 # ─────────────────────── живой предпросмотр (стриминг) ─────────────────────
 
-function dictate_stream_cleanup
+function dictate_stream_owns --argument-names seq
+    set -l owner (cat $DICT_DIR/stream.owner/seq 2>/dev/null)
+    test -n "$seq"; and test "$seq" = "$owner"
+end
+
+function dictate_stream_cleanup --argument-names seq
+    set -l dir $DICT_DIR/stream-$seq
+    dictate_stream_owns "$seq"; or return 0
+    mkdir $dir/cleanup 2>/dev/null; or return 0
     for pf in stream.pid live.pid preview.pid
-        set -l p (cat $DICT_DIR/$pf 2>/dev/null)
+        set -l p (cat $dir/$pf 2>/dev/null)
         if string match -qr '^[1-9][0-9]*$' -- "$p"; and test -r /proc/$p/cmdline
             set -l cmd (string join ' ' -- (string split0 < /proc/$p/cmdline 2>/dev/null))
-            if string match -q '*tinyasr_stream.py*' -- "$cmd"; or string match -q '*stream_live.py*' -- "$cmd"
-                kill $p 2>/dev/null
+            if string match -q -- "*$dir/stream.txt*" "$cmd"
+                if string match -q '*tinyasr_stream.py*' -- "$cmd"; or string match -q '*stream_live.py*' -- "$cmd"
+                    kill $p 2>/dev/null
+                end
             end
         end
-        rm -f $DICT_DIR/$pf
+        rm -f $dir/$pf
     end
-    rm -f $DICT_DIR/stream.stop $DICT_DIR/stream.clear $DICT_DIR/stream.cleared $DICT_DIR/stream.txt $DICT_DIR/stream.final $DICT_DIR/stream.final.tmp $DICT_DIR/stream.result
+    rm -f $dir/stream.stop $dir/stream.clear $dir/stream.cleared $dir/stream.txt $dir/stream.final $dir/stream.final.tmp $dir/stream.result $dir/stream.result.tmp
+    rm -f $DICT_DIR/stream.owner/seq
+    rmdir $DICT_DIR/stream.owner 2>/dev/null
+    rmdir $dir/cleanup $dir 2>/dev/null
+end
+
+function dictate_stream_abandon --argument-names seq
+    set -l dir $DICT_DIR/stream-$seq
+    dictate_stream_owns "$seq"; or return 0
+    printf 'cancel\n' > $dir/stream.stop
+    printf 'cancel\n' > $dir/stream.clear
+    for i in (seq 150)
+        test -f $dir/stream.result; and break
+        sleep 0.05
+    end
+    # Без подтверждения не запускаем другой живой ввод: старый процесс
+    # всё ещё может завершать вызов ydotool. Обычная диктовка доступна.
+    if test -f $dir/stream.result
+        # A failed job may be requeued later. Do not paste its entire final
+        # over a draft that could not be cleared.
+        if test (cat $dir/stream.result | string trim) != cleared
+            touch $DICT_DIR/stream-review-$seq
+        end
+        dictate_stream_cleanup "$seq"
+    else
+        touch $DICT_DIR/stream-review-$seq
+        dictate_log "STREAM $seq: clear not acknowledged; live owner retained"
+    end
 end
 
 function dictate_stream_start --argument-names wav seq target
@@ -2165,29 +2209,47 @@ function dictate_stream_start --argument-names wav seq target
     set -l script $WD_LIBDIR/tinyasr_stream.py
     test -f $script; or set script $HOME/.local/share/whisper-dictate/tinyasr_stream.py
     test -f $script; or return 0
-    dictate_stream_cleanup
-    set -l state $DICT_DIR/stream.txt
-    printf 'recording\nСлушаю…\n' > $state
-    setsid python3 $script --wav $wav --state $state --stop $DICT_DIR/stream.stop >/dev/null 2>&1 &
-    echo $last_pid > $DICT_DIR/stream.pid
-    # 28.12.2026: живой текст печатается прямо в целевом окне (не в отдельном
-    # окне предпросмотра). Если фокус ушёл из целевого окна — обновления ждут.
     set -l live $WD_LIBDIR/stream_live.py
     test -f $live; or set live $HOME/.local/share/whisper-dictate/stream_live.py
+    test -f $live; or return 0
+    # Никогда не перезаписываем глобальные файлы предыдущей сессии.
+    # Если предыдущая диктовка ещё распознаётся/ждёт вставки, эта запись
+    # остаётся обычной (финальной), без конкурирующего живого ввода.
+    test -n "$target"; or return 0
+    test -d $WORKER_LOCK; and return 0
+    test (count (dictate_list_jobs)) -gt 0; and return 0
+    test (count (dictate_list_pending)) -gt 0; and return 0
+    mkdir $DICT_DIR/stream.owner 2>/dev/null; or return 0
+    echo "$seq" > $DICT_DIR/stream.owner/seq
+    set -l dir $DICT_DIR/stream-$seq
+    if not mkdir -m 700 $dir 2>/dev/null
+        rm -f $DICT_DIR/stream.owner/seq
+        rmdir $DICT_DIR/stream.owner 2>/dev/null
+        return 0
+    end
+    rm -f $dir/stream.result $dir/stream.final $dir/stream.clear
+    set -l state $dir/stream.txt
+    printf 'recording\nСлушаю…\n' > $state
+    setsid python3 $script --wav $wav --state $state --stop $dir/stream.stop >/dev/null 2>&1 &
+    echo $last_pid > $dir/stream.pid
+    # 28.12.2026: живой текст печатается прямо в целевом окне (не в отдельном
+    # окне предпросмотра). Если фокус ушёл из целевого окна — обновления ждут.
     if test -f $live
         setsid python3 $live --state $state --target "$target" \
-            --clear $DICT_DIR/stream.clear --final $DICT_DIR/stream.final \
-            --result $DICT_DIR/stream.result >/dev/null 2>&1 &
-        echo $last_pid > $DICT_DIR/live.pid
+            --clear $dir/stream.clear --final $dir/stream.final \
+            --result $dir/stream.result >/dev/null 2>&1 &
+        echo $last_pid > $dir/live.pid
     end
 end
 
-function dictate_stream_stop --argument-names mode
-    test -f $DICT_DIR/stream.pid; or return 0
+function dictate_stream_stop --argument-names seq mode
+    set -l dir $DICT_DIR/stream-$seq
+    dictate_stream_owns "$seq"; or return 0
+    test -f $dir/stream.pid; or return 0
     test -n "$mode"; or set mode done
-    printf '%s\n' $mode > $DICT_DIR/stream.stop
+    printf '%s\n' $mode > $dir/stream.stop
     if test "$mode" = cancel
-        printf 'cancel\n' > $DICT_DIR/stream.clear
+        printf 'cancel\n' > $dir/stream.clear
     end
 end
 
@@ -2195,27 +2257,46 @@ end
 # целевом окне промежуточный текст НА МЕСТЕ (обычно лишь хвост), без
 # «стереть всё и напечатать заново». Если получилось — DICTATE_STREAM_APPLIED=1,
 # и обычная вставка пропускается. Иначе — fallback на обычную вставку.
-function dictate_stream_finish --argument-names text
+function dictate_stream_finish --argument-names seq text
+    set -l dir $DICT_DIR/stream-$seq
     set -g DICTATE_STREAM_APPLIED 0
-    test -f $DICT_DIR/live.pid; or return 0
-    printf '%s' "$text" > $DICT_DIR/stream.final.tmp 2>/dev/null
-    and mv -f $DICT_DIR/stream.final.tmp $DICT_DIR/stream.final 2>/dev/null
-    for i in (seq 150)
-        test -f $DICT_DIR/stream.result; and break
-        sleep 0.02
+    if test -f $DICT_DIR/stream-review-$seq
+        printf '%s' "$text" > $DICT_DIR/stream-final-$seq.txt
+        set -g DICTATE_STREAM_APPLIED 1
+        notify-send "Диктовка: итог сохранён" "Черновик предыдущей попытки не проверен: $DICT_DIR/stream-final-$seq.txt"
+        return 0
+    end
+    dictate_stream_owns "$seq"; or return 0
+    test -f $dir/live.pid; or begin
+        dictate_stream_cleanup "$seq"
+        return 0
+    end
+    printf '%s' "$text" > $dir/stream.final.tmp 2>/dev/null
+    and mv -f $dir/stream.final.tmp $dir/stream.final 2>/dev/null
+    for i in (seq 200)
+        test -f $dir/stream.result; and break
+        sleep 0.05
     end
     set -l r ""
-    test -f $DICT_DIR/stream.result; and set r (cat $DICT_DIR/stream.result 2>/dev/null | string trim)
+    test -f $dir/stream.result; and set r (cat $dir/stream.result 2>/dev/null | string trim)
     if test "$r" = applied; or test "$r" = kept
         set -g DICTATE_STREAM_APPLIED 1
         if test "$r" = kept
-            dictate_log "STREAM: final text differs too much — оставлен живой текст без стирания"
+            printf '%s' "$text" > $DICT_DIR/stream-final-$seq.txt
+            dictate_log "STREAM $seq: final differs; saved separately"
         end
-    else if test "$r" = uncleared
-        dictate_log "STREAM: final text not updated in place (целевое окно не в фокусе)"
+    else if test "$r" != untouched
+        # Невозможно доказать, что черновик не был (частично) вставлен:
+        # сохраняем итог, не повторяем автоматическую вставку.
+        set -g DICTATE_STREAM_APPLIED 1
+        printf '%s' "$text" > $DICT_DIR/stream-final-$seq.txt
+        notify-send "Диктовка: итог сохранён" "Автовставка остановлена: $DICT_DIR/stream-final-$seq.txt"
     end
-    rm -f $DICT_DIR/stream.result $DICT_DIR/stream.final $DICT_DIR/stream.final.tmp \
-        $DICT_DIR/stream.clear $DICT_DIR/stream.txt $DICT_DIR/stream.stop $DICT_DIR/live.pid
+    if test -n "$r"
+        dictate_stream_cleanup "$seq"
+    else
+        dictate_log "STREAM $seq: no terminal result; live owner retained"
+    end
 end
 
 # ──────────────────────────── старт / стоп ─────────────────────────────────
@@ -2286,7 +2367,7 @@ function dictate_stop
     # dictate_kill_lock ждёт выхода pw-record (см. dictate_kill_pid), так что
     # заголовок WAV к этому моменту уже дописан — фиксированная пауза не нужна.
     dictate_kill_lock
-    dictate_stream_stop done
+    dictate_stream_stop "$seq" done
 
     # Какую дорожку распознавать: основную (через EasyEffects — их шумодав и
     # эквалайзер) или сырой микрофон. Меняем только если основная молчит

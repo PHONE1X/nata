@@ -11,6 +11,7 @@ import argparse
 import fcntl
 import glob
 import json
+import math
 import os
 import subprocess
 import sys
@@ -86,12 +87,13 @@ class Typer:
         self.dry = dry
         self.shown = ""
         self.action = ""
+        self.uncertain = False
 
     def wait_mods(self, timeout=2.0):
         if self.dry:
             return True
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if not mods_held():
                 return True
             time.sleep(0.05)
@@ -101,7 +103,7 @@ class Typer:
         if self.dry:
             return True
         if not self.target:
-            return True
+            return False
         try:
             out = subprocess.run(
                 ["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2
@@ -122,6 +124,11 @@ class Typer:
 
     def replace(self, new_text, guard=False):
         new_text = new_text.replace("\r", " ").replace("\n", " ").strip()
+        if self.uncertain:
+            return False
+        if self.shown and not self.focused():
+            self.uncertain = True
+            return False
         if new_text == self.shown:
             self.action = "same"
             return True
@@ -135,7 +142,7 @@ class Typer:
             p += 1
         # финальный текст, сильно расходящийся с уже напечатанным живым текстом:
         # не стирать всё и не перепечатывать заново — оставить живой текст.
-        if guard and old and p < max(1, int(len(old) * 0.55)):
+        if guard and old and p < max(1, math.ceil(len(old) * 0.55)):
             self.action = "kept"
             log(f"final differs too much (prefix={p}/{len(old)}) — live text kept")
             return True
@@ -149,8 +156,12 @@ class Typer:
             back = old.rfind(" ", 0, p)
             if back > 0:
                 p = back + 1
+        if guard and old and p < max(1, math.ceil(len(old) * 0.55)):
+            self.action = "kept"
+            return True
         tail_del = len(old) - p
         if tail_del > 0:
+            self.uncertain = True
             args = ["ydotool", "key", "--key-delay", "2"]
             for _ in range(tail_del):
                 args.extend([YD_BACKSPACE, YD_BACKSPACE_UP])
@@ -158,31 +169,41 @@ class Typer:
                 return False
         add = new_text[p:]
         if add:
+            if not self.focused() or not self.wait_mods(2.0) or not self.focused():
+                return False
             if not self._run(["wl-copy", "--", add], timeout=3):
                 return False
             # дать wl-copy обновить буфер
             time.sleep(0.03)
+            if not self.focused() or not self.wait_mods(2.0) or not self.focused():
+                return False
+            self.uncertain = True
             if not self._run(["ydotool", "key", "--key-delay", "0"] + YD_CTRL_V, timeout=3):
                 return False
+        self.uncertain = False
         self.shown = new_text
         self.action = "applied"
         log(f"updated shown={len(self.shown)} (prefix={p}, del={tail_del}, add={len(add)})")
         return True
 
     def clear(self):
+        if self.uncertain:
+            return False
         if not self.shown:
             return True
         if not self.focused():
             return False
-        if not self.wait_mods(2.0):
+        if not self.wait_mods(2.0) or not self.focused():
             return False
         args = ["ydotool", "key", "--key-delay", "2"]
         for _ in range(len(self.shown)):
             args.extend([YD_BACKSPACE, YD_BACKSPACE_UP])
+        self.uncertain = True
         ok = self._run(args, timeout=6)
         if ok:
             log(f"cleared {len(self.shown)} chars")
             self.shown = ""
+            self.uncertain = False
         return ok
 
 
@@ -193,7 +214,7 @@ def read_state(path):
         st, _, body = data.partition("\n")
         return st.strip(), body.strip()
     except OSError:
-        return "recording", ""
+        return "missing", ""
 
 
 def main():
@@ -218,17 +239,20 @@ def main():
                         final = f.read().strip()
                 except OSError:
                     pass
-                deadline = time.time() + 2.5
+                deadline = time.monotonic() + 2.5
                 ok = False
                 while True:
                     ok = typer.replace(final, guard=True)
-                    if ok or time.time() >= deadline:
+                    if ok or typer.uncertain or time.monotonic() >= deadline:
                         break
                     time.sleep(0.05)
-                result = ("kept" if typer.action == "kept" else "applied") if ok else "uncleared"
+                result = ("kept" if typer.action == "kept" else "applied") if ok else (
+                    "uncleared" if typer.shown or typer.uncertain else "untouched"
+                )
                 try:
-                    with open(a.result, "w", encoding="utf-8") as f:
+                    with open(a.result + ".tmp", "w", encoding="utf-8") as f:
                         f.write(result)
+                    os.replace(a.result + ".tmp", a.result)
                 except OSError:
                     pass
                 try:
@@ -239,18 +263,26 @@ def main():
             if os.path.exists(a.clear):
                 # отмена записи: стереть живой текст и выйти
                 ok = typer.clear()
-                deadline = time.time() + 1.2
-                while not ok and time.time() < deadline:
+                deadline = time.monotonic() + 1.2
+                while not ok and not typer.uncertain and time.monotonic() < deadline:
                     time.sleep(0.05)
                     ok = typer.clear()
+                try:
+                    with open(a.result + ".tmp", "w", encoding="utf-8") as f:
+                        f.write("cleared" if ok else "uncleared")
+                    os.replace(a.result + ".tmp", a.result)
+                except OSError:
+                    pass
                 try:
                     os.unlink(a.clear)
                 except OSError:
                     pass
                 return 0 if ok else 2
             st, body = read_state(a.state)
+            if typer.shown and not typer.focused():
+                typer.uncertain = True
             if st == "recording":
-                now = time.time()
+                now = time.monotonic()
                 if now - last_update >= 0.12:
                     text = body if body and body != "Слушаю…" else ""
                     if typer.replace(text):
