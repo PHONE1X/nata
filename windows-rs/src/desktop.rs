@@ -68,6 +68,7 @@ struct Status {
     last: String,
     last_meta: String,
     note: String,
+    stream_text: String,
 }
 type State = Arc<Mutex<Status>>;
 type Config = Arc<RwLock<Settings>>;
@@ -275,6 +276,11 @@ impl App {
                 ));
                 ui.label(&st.note);
                 ui.separator();
+                if !st.stream_text.is_empty() {
+                    ui.separator();
+                    ui.strong("Живой текст (стриминг TinyASR)");
+                    ui.label(&st.stream_text);
+                }
                 ui.label("Последняя диктовка (только в памяти)");
                 ui.label(&st.last_meta);
                 ui.label(&st.last);
@@ -384,6 +390,11 @@ impl App {
                             ui.selectable_value(&mut self.edit.device, d.clone(), d);
                         }
                     });
+                ui.checkbox(
+                    &mut self.edit.streaming,
+                    "Живой предпросмотр текста во время записи (стриминг TinyASR)",
+                );
+                ui.label("ОТДЕЛЬНАЯ ОПЦИЯ. При включении во время записи работает потоковая сессия TinyASR и текст обновляется в реальном времени в «Обзоре». НАГРУЗКА НА CPU ЗАМЕТНО ВЫРАСТАЕТ: модель считается постоянно, пока идёт запись (даже в тишине). На стопе итоговый текст всё равно распознаётся обычным путём. Работает только с backend TinyASR; при GigaAM/OpenRouter предпросмотра нет.");
                 ui.checkbox(&mut self.edit.boost, "Усиливать тихую запись");
                 ui.add(
                     egui::Slider::new(&mut self.edit.threshold_db, -80.0..=-5.)
@@ -618,6 +629,7 @@ fn work(
 ) {
     let mut rec: Option<(Recorder, Instant, Option<Target>, Settings)> = None;
     let mut model: Option<(usize, Engine)> = None;
+    let mut stream_tx: Option<std::sync::mpsc::Sender<engine::StreamMsg>> = None;
     while !quit.load(Ordering::Acquire) {
         let ev = rx.recv_timeout(Duration::from_millis(100));
         let pressed = match ev {
@@ -638,8 +650,30 @@ fn work(
                 }
                 match Recorder::start(&s.device) {
                     Ok(r) => {
-                        rec = Some((r, Instant::now(), target, s));
+                        rec = Some((r, Instant::now(), target, s.clone()));
                         state.lock().unwrap().phase = "Идёт запись".into();
+                        state.lock().unwrap().stream_text.clear();
+                        if s.streaming && s.backend == Backend::TinyAsr {
+                            let st = state.clone();
+                            let ct = ctx.clone();
+                            let cb = move |txt: &str| {
+                                let mut g = st.lock().unwrap();
+                                if let Some(t) = txt.strip_prefix("done\n") {
+                                    g.stream_text = t.to_owned();
+                                } else if let Some(t) = txt.strip_prefix("error\n") {
+                                    g.stream_text = format!("Ошибка стриминга: {t}");
+                                } else {
+                                    g.stream_text = txt.to_owned();
+                                }
+                                drop(g);
+                                ct.request_repaint();
+                            };
+                            match engine::spawn_stream(&p.models, s.language.clone(), s.threads, cb)
+                            {
+                                Ok(tx) => stream_tx = Some(tx),
+                                Err(e) => note(&state, &ctx, format!("Стриминг: {e:#}")),
+                            }
+                        }
                         tray.tip("Nata • идёт запись");
                         ctx.request_repaint();
                         log(&p.log, "record_start");
@@ -652,7 +686,16 @@ fn work(
         if pressed.is_none()
             && rec.as_ref().unwrap().1.elapsed() < Duration::from_secs(recorder::SECS)
         {
+            if let (Some(tx), Some((r, _, _, _))) = (stream_tx.as_ref(), rec.as_mut()) {
+                let chunk = r.drain_live(4000);
+                if !chunk.is_empty() {
+                    let _ = tx.send(engine::StreamMsg::Audio(chunk));
+                }
+            }
             continue;
+        }
+        if let Some(tx) = stream_tx.take() {
+            let _ = tx.send(engine::StreamMsg::Stop);
         }
         busy.store(true, Ordering::Release);
         let (r, start, t, s) = rec.take().unwrap();

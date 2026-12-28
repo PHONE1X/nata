@@ -22,6 +22,7 @@ pub struct Recorder {
     rate: u32,
     data: Arc<Mutex<Vec<f32>>>,
     bad: Arc<AtomicBool>,
+    sent: usize,
 }
 impl Recorder {
     pub fn start(name: &str) -> Result<Self> {
@@ -61,7 +62,21 @@ impl Recorder {
             rate,
             data,
             bad,
+            sent: 0,
         })
+    }
+    /// Порция новых сэмплов для живого предпросмотра (16 кГц моно f32).
+    /// Накапливаемые данные не удаляются — итоговое распознавание берёт всё.
+    pub fn drain_live(&mut self, min_raw: usize) -> Vec<f32> {
+        let a = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if a.len() < self.sent.saturating_add(min_raw) {
+            return Vec::new();
+        }
+        let chunk = a[self.sent..].to_vec();
+        let new_len = a.len();
+        drop(a);
+        self.sent = new_len;
+        nata_windows::core::pcm16k(&chunk, self.rate).unwrap_or_default()
     }
     pub fn finish(self) -> Result<Vec<f32>> {
         drop(self.stream);

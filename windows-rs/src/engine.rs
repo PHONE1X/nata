@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
+    sync::mpsc,
 };
 use tempfile::NamedTempFile;
 pub const REV: &str = "39021c5372df3d311c9968583c60331e03ab097b";
@@ -104,9 +105,131 @@ impl Engine {
         Ok(words.trim().to_owned())
     }
 }
+
+/// Сообщения потоку живого предпросмотра (TinyASR streaming Session).
+pub enum StreamMsg {
+    Audio(Vec<f32>),
+    Stop,
+}
+
+fn stream_words(ws: &[tinyasr::Word]) -> String {
+    let mut out = String::new();
+    for w in ws {
+        if !out.is_empty() && !w.join {
+            out.push(' ');
+        }
+        out.push_str(&w.text);
+    }
+    out
+}
+
+fn apply_stream(
+    events: &[tinyasr::Event],
+    committed: &mut Vec<tinyasr::Word>,
+    visible: &mut Vec<tinyasr::Word>,
+) -> String {
+    for ev in events {
+        match ev {
+            tinyasr::Event::Commit(ws) => {
+                committed.extend(ws.iter().cloned());
+                *visible = committed.clone();
+            }
+            tinyasr::Event::Replace(ws) => {
+                *committed = ws.clone();
+                *visible = ws.clone();
+            }
+            tinyasr::Event::Partial { open, tail } => {
+                let mut v = committed.clone();
+                v.extend(open.iter().cloned());
+                v.extend(tail.iter().cloned());
+                *visible = v;
+            }
+            tinyasr::Event::Eou { .. } => {}
+        }
+    }
+    let text = if visible.is_empty() {
+        stream_words(committed)
+    } else {
+        stream_words(visible)
+    };
+    text.trim().to_owned()
+}
+
+/// Запускает потоковый TinyASR (Session) в отдельном потоке. Callback получает
+/// текущий текст; в конце — "done\n<итог>" или "error\n<причина>".
+pub fn spawn_stream(
+    dir: &Path,
+    lang: String,
+    threads: usize,
+    status: impl Fn(&str) + Send + 'static,
+) -> Result<mpsc::Sender<StreamMsg>> {
+    for (name, len, hash) in FILES {
+        verify(&dir.join(name), len, hash)
+            .with_context(|| format!("Проверьте установку TinyASR: {name}"))?;
+    }
+    let (asr, vad) = (dir.join(FILES[0].0), dir.join(FILES[1].0));
+    let (tx, rx) = mpsc::channel::<StreamMsg>();
+    std::thread::spawn(move || {
+        let r = (|| -> Result<()> {
+            let mut m = tinyasr::Models::load_file(asr, vad).map_err(anyhow::Error::msg)?;
+            m.set_threads(threads.clamp(1, 16));
+            let mut opt = tinyasr::Options::default();
+            opt.beam = 4;
+            opt.low_cpu = true;
+            let mut s = tinyasr::Session::new(&m, &lang, opt).map_err(anyhow::Error::msg)?;
+            let (mut committed, mut visible) = (Vec::new(), Vec::new());
+            // лёгкий паддинг в начале, чтобы не срезалось первое слово
+            let _ = apply_stream(&s.push(&[0.0; 6400]), &mut committed, &mut visible);
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    StreamMsg::Audio(pcm) => {
+                        if pcm.is_empty() {
+                            continue;
+                        }
+                        let text = apply_stream(&s.push(&pcm), &mut committed, &mut visible);
+                        status(&text);
+                    }
+                    StreamMsg::Stop => {
+                        let text = apply_stream(&s.finish(), &mut committed, &mut visible);
+                        status(&format!("done\n{text}"));
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            status(&format!("error\n{e:#}"));
+        }
+    });
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stream_words_joins_and_marks() {
+        let w = |t: &str, join: bool| tinyasr::Word {
+            text: t.into(),
+            start: 0.,
+            end: 0.,
+            join,
+        };
+        assert_eq!(
+            stream_words(&[w("Привет", false), w(",", true), w("мир", false)]),
+            "Привет, мир"
+        );
+        let mut c = vec![w("Раз", false)];
+        let mut v = vec![];
+        let ev = [tinyasr::Event::Partial {
+            open: vec![w("два", false)],
+            tail: vec![],
+        }];
+        assert_eq!(apply_stream(&ev, &mut c, &mut v), "Раз два");
+        let ev = [tinyasr::Event::Commit(vec![w("три", false)])];
+        assert_eq!(apply_stream(&ev, &mut c, &mut v), "Раз три");
+    }
     #[test]
     fn refuses_bad_download() {
         use flate2::{Compression, write::GzEncoder};

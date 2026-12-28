@@ -33,6 +33,8 @@ pub struct Settings {
     pub threads: usize,
     pub fillers: bool,
     pub repeats: bool,
+    /// Живой предпросмотр (TinyASR streaming) — отдельная опция, выше CPU.
+    pub streaming: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -52,6 +54,7 @@ impl Default for Settings {
             threads: 4,
             fillers: true,
             repeats: true,
+            streaming: false,
         }
     }
 }
