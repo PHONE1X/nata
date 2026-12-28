@@ -137,6 +137,7 @@ fn learn_summary() -> String {
         "on" => "Gemini (облако)",
         "off" => "без чистки",
         "rules" => "локальные правила",
+        "small" => "RUPunct Small (пунктуация/регистр, локально)",
         other => other,
     };
     let onoff = |v: &str| if matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true") { "вкл" } else { "выкл" };
@@ -176,20 +177,32 @@ pub fn build() -> gtk::Box {
     gemini.set_group(Some(&raw));
     let local = gtk::CheckButton::with_label("Локальные правила — локально, без сети");
     local.set_group(Some(&raw));
+    let small = gtk::CheckButton::with_label("RUPunct Small — пунктуация и регистр (локально, ~29 МБ)");
+    small.set_group(Some(&raw));
     mode.append(&raw);
     mode.append(&gemini);
     mode.append(&local);
+    mode.append(&small);
     if m0 == "on" {
         gemini.set_active(true);
     } else if m0 == "off" {
         raw.set_active(true);
     } else if m0 == "rules" {
         local.set_active(true);
+    } else if m0 == "small" {
+        small.set_active(true);
     } else {
         ui::note(&mode, "В конфигурации задан неизвестный режим POLISH. Он сохранится без изменений, пока вы явно не выберете один из вариантов.");
     }
     ui::note(&mode, "Локальные правила: без сети и LLM — убирают слова-паразиты, повторы, лишние пробелы, ставят заглавные буквы; плюс ваши замены из файла правил (TSV: что_заменить<TAB>на_что). Качество экспериментальное.");
+    ui::note(&mode, "RUPunct Small: локальная нейросеть только для пунктуации и регистра (BERT-small INT8 ~29 МБ, без сети, ~0.2–0.3 с). НЕ удаляет слова-паразиты и не исправляет ошибки слов — для этого нужны правила/Gemini; зато не теряет слова.");
     ui::note(&mode, "Выбор взаимоисключающий. Исходный текст отключает только постобработку: отдельно выбранное облачное распознавание может отправлять аудио. При Gemini распознанный текст передаётся Google, даже если само распознавание локальное. Проверьте конфиденциальность перед включением.");
+
+    let rupunct_group = ui::group(&page, "RUPunct Small (пунктуация и регистр)");
+    ui::note(&rupunct_group, "Локальная модель RUPunct/RUPunct_small (MIT, ONNX INT8 ~29 МБ) + tokenizer; ставится в ~/.local/share/whisper-dictate/rupunct с отдельным venv (onnxruntime + tokenizers, pip один раз, ~50 МБ). Работает как режим POLISH=small и не обращается в сеть.");
+    let rupunct_out = ui::output(&rupunct_group);
+    ui::setup_button(&rupunct_group, &rupunct_out, "Установить RUPunct Small (модель + venv)", &["rupunct", "install"]);
+    ui::setup_button(&rupunct_group, &rupunct_out, "Проверить установку RUPunct", &["rupunct", "status"]);
 
     let threshold_group = ui::group(&page, "Когда вызывать Gemini");
     let min_words0 = config::get("POLISH_MIN_WORDS", "5");
@@ -322,7 +335,7 @@ pub fn build() -> gtk::Box {
     let baseline = Arc::new(Mutex::new(baseline));
     btn.connect_clicked(move |btn| {
         let before = match baseline.lock() { Ok(b) => b.clone(), Err(_) => { status.set_label("Не удалось прочитать исходное состояние."); return; } };
-        let mode = if gemini.is_active() { "on".to_owned() } else if local.is_active() { "rules".to_owned() } else if raw.is_active() { "off".to_owned() } else { before[0].1.clone() };
+        let mode = if gemini.is_active() { "on".to_owned() } else if local.is_active() { "rules".to_owned() } else if small.is_active() { "small".to_owned() } else if raw.is_active() { "off".to_owned() } else { before[0].1.clone() };
         let values = [
             mode,
             model.text().to_string(),

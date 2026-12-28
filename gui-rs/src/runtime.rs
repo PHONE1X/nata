@@ -228,6 +228,7 @@ fn safe_setup(args: &[&str]) -> bool {
         }
         ["qs", "ii" | "standalone", "status" | "install" | "remove"] => true,
         ["tinyasr", "install" | "status" | "uninstall"] => true,
+        ["rupunct", "install" | "status" | "uninstall"] => true,
         _ => false,
     }
 }
@@ -245,9 +246,9 @@ pub fn setup(args: &[&str]) -> Result<String, String> {
             }
         }
     }
-    let seconds = if matches!(args, ["auto", _] | ["whisper-models", "download", _] | ["tinyasr", "install"]) {
+    let seconds = if matches!(args, ["auto", _] | ["whisper-models", "download", _] | ["tinyasr", "install"] | ["rupunct", "install"]) {
         1800
-    } else if matches!(args, ["tinyasr", _]) {
+    } else if matches!(args, ["tinyasr", _] | ["rupunct", _]) {
         120
     } else {
         30

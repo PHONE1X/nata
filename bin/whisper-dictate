@@ -624,6 +624,29 @@ end
 # ошибке там остаётся исходный текст: диктовка важнее красоты.
 function dictate_polish_text --argument-names seq text
     set -g DICTATE_POLISHED "$text"
+    # 28.12.2026: RUPunct Small — локальная пунктуация/регистр (ONNX ~29 МБ).
+    if test "$POLISH" = small
+        set -l t0 (date +%s.%N)
+        set -l rdir $HOME/.local/share/whisper-dictate/rupunct
+        set -l rpy $rdir/venv/bin/python
+        set -l rscr $rdir/polish-rupunct.py
+        if test -x "$rpy"; and test -f "$rscr"
+            set -l out (printf '%s' "$text" | "$rpy" "$rscr" 2>/dev/null | string collect)
+            set -l t1 (date +%s.%N)
+            set -l dt (math -s2 "$t1 - $t0")
+            if test -n "$out"
+                set -g DICTATE_POLISHED (string trim -- "$out" | string collect)
+                set -l L (string length -- "$text")
+                set -l P (string length -- "$DICTATE_POLISHED")
+                dictate_log "POLISH $seq: RUPunct Small, $L→$P символов за $dt s"
+            else
+                dictate_log "POLISH $seq: RUPunct Small не сработал — исходный текст"
+            end
+        else
+            dictate_log "POLISH $seq: RUPunct Small не установлен (whisper-dictate-setup rupunct install) — исходный текст"
+        end
+        return 0
+    end
     # 28.12.2026: локальная чистка правилами (без сети/LLM) — POLISH=rules.
     if test "$POLISH" = rules
         set -l t0 (date +%s.%N)

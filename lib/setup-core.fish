@@ -765,3 +765,14 @@ function wd_tinyasr
     end
     python3 $script $argv
 end
+
+
+# 28.12.2026: RUPunct Small (пунктуация/регистр) — установка модели и venv.
+function wd_rupunct
+    set -l script $WD_LIBDIR/rupunct_install.py
+    if not test -f $script
+        echo "rupunct_install.py не найден: $script" >&2
+        return 1
+    end
+    python3 $script $argv
+end

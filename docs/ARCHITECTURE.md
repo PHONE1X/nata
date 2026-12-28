@@ -28,6 +28,7 @@
 4. **Чистка текста.** `POLISH`:
    - `off` — текст вставляется как пришёл;
    - `rules` — `lib/polish-rules.py` (стандартные правила + `polish-rules.tsv` + `polish-rules-auto.tsv`);
+   - `small` — RUPunct Small (`lib/polish-rupunct.py`, ONNX INT8 BERT-small в `~/.local/share/whisper-dictate/rupunct`, venv onnxruntime+tokenizers): только пунктуация/регистр, ~0.25 с, без сети, слова не удаляет;
    - `on` — запрос в Gemini (`POLISH_URL`, `POLISH_MODEL`, ключ из `POLISH_API_KEY` / `POLISH_KEY_FILE` / secrets / keyring). При сбое, пустом/оборванном ответе, подмене чисел или слишком сильном изменении длины вставляется исходный текст.
    - После успешной чистки Gemini при `POLISH_LEARN=on` пара сохраняется и в фоне проверяется, не пора ли собрать правила.
 5. **Вставка.** Текст в `wl-copy`, фокус возвращается в исходное окно (Hyprland), вставка `ydotool ctrl+v` (или `wtype`). При сбое запись остаётся в `~/.cache/dictate/failed` для `--retry-failed`.

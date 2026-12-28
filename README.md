@@ -136,12 +136,14 @@ wl-copy + ydotool Ctrl+V в целевое окно (Hyprland возвращае
 |---|---|---|
 | Gemini | `POLISH=on` | Пунктуация, регистр, филлеры, явные ошибки STT; ~1.2–1.6 с, облако |
 | Правила | `POLISH=rules` | Офлайн ~0.02 с: филлеры, повторы, пробелы, регистр + свои замены |
+| RUPunct Small | `POLISH=small` | Локально только пунктуация/регистр (BERT-small INT8 ~29 МБ, ~0.25 с), слова не удаляет |
 | Выкл | `POLISH=off` | Текст TinyASR как есть (пунктуация/регистр у него уже есть) |
 
 - Свои правила: `~/.config/whisper-dictate/polish-rules.tsv` — строки `что_заменить<TAB>на_что`, можно `/регулярка/`.
 - Автоправила: `~/.config/whisper-dictate/polish-rules-auto.tsv` — их пишет `lib/polish-learn.py`.
 - Обучение: `POLISH_LEARN=on` — при успешной чистке Gemini пара «сырой → чистый» сохраняется в `~/.local/state/dictate/polish-pairs.jsonl` (0600, это текст диктовок). Раз в `POLISH_LEARN_EVERY` пар (по умолчанию 6) Gemini предлагает короткие замены, они проверяются по реальным парам и дописываются в автоправила. При `POLISH_AUTO_SWITCH=on` и достижении `POLISH_LEARN_TARGET` правил (по умолчанию 15) `POLISH` автоматически становится `rules`, и Gemini перестаёт вызываться.
 - Ручной сбор: `whisper-dictate --learn-rules` или кнопка в GUI.
+- **RUPunct Small** (`POLISH=small`): локальная модель RUPunct/RUPunct_small (MIT, ONNX INT8 29 МБ, onnxruntime+tokenizers в отдельном venv) восстанавливает пунктуацию и регистр, не удаляет слова. Установка: `whisper-dictate-setup rupunct install` или кнопка в GUI «Чистка текста»; ~0.25 с на диктовку, без сети.
 - Экономия времени Gemini: `POLISH_MIN_WORDS` / `POLISH_MIN_CHARS` — короче порога текст вставляется без облачной чистки (0 отключает порог); `POLISH_LEARN_MAX_PAIRS` — жёсткий предел обучения, после него автопереключение на `rules` даже при недоборе `POLISH_LEARN_TARGET`. Полностью без Gemini: `POLISH=rules` (0.02 с) или `POLISH=off`.
 - В GUI на странице «Чистка текста» видно: текущий режим, включено ли обучение/автопереключение, сколько накоплено/разобрано пар и сколько правил.
 
