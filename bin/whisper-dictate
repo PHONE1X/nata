@@ -2206,8 +2206,11 @@ function dictate_stream_finish --argument-names text
     end
     set -l r ""
     test -f $DICT_DIR/stream.result; and set r (cat $DICT_DIR/stream.result 2>/dev/null | string trim)
-    if test "$r" = applied
+    if test "$r" = applied; or test "$r" = kept
         set -g DICTATE_STREAM_APPLIED 1
+        if test "$r" = kept
+            dictate_log "STREAM: final text differs too much — оставлен живой текст без стирания"
+        end
     else if test "$r" = uncleared
         dictate_log "STREAM: final text not updated in place (целевое окно не в фокусе)"
     end

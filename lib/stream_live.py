@@ -8,6 +8,8 @@
 По файлу --clear очищает набранный текст и выходит (маркер --cleared).
 """
 import argparse
+import fcntl
+import glob
 import json
 import os
 import subprocess
@@ -27,11 +29,73 @@ def log(msg):
         pass
 
 
+_NB = (0x2FF + 7) // 8
+_EVIOCGKEY = (2 << 30) | (_NB << 16) | (0x45 << 8) | 0x18
+_KEY_A = 30
+_MODS = {29: "ctrl", 97: "ctrl", 42: "shift", 54: "shift",
+         56: "alt", 100: "alt", 125: "super", 126: "super"}
+
+
+def _keyboards():
+    found = []
+    for node in sorted(glob.glob("/sys/class/input/event*")):
+        try:
+            words = open(node + "/device/capabilities/key").read().split()
+        except OSError:
+            continue
+        try:
+            mask = int("".join(w.zfill(16) for w in words) or "0", 16)
+        except ValueError:
+            continue
+        if mask >> _KEY_A & 1:
+            found.append("/dev/input/" + os.path.basename(node))
+    return found
+
+
+def mods_held():
+    """Модификаторы, физически зажатые сейчас (как в dictate_wait_mods_released).
+    Нужно, чтобы Ctrl+V с ydotool при зажатом SUPER не превратился в
+    CTRL+SUPER+V (бинд pavucontrol-qt) в Hyprland."""
+    if os.environ.get("DICTATE_NO_MOD_WAIT"):
+        return set()
+    devs = _keyboards()
+    if not devs:
+        return set()
+    down = set()
+    for path in devs:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            keys = bytearray(_NB)
+            fcntl.ioctl(fd, _EVIOCGKEY, keys)
+            for code, name in _MODS.items():
+                if keys[code >> 3] >> (code & 7) & 1:
+                    down.add(name)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return down
+
+
 class Typer:
     def __init__(self, target, dry=False):
         self.target = target.strip()
         self.dry = dry
         self.shown = ""
+        self.action = ""
+
+    def wait_mods(self, timeout=2.0):
+        if self.dry:
+            return True
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not mods_held():
+                return True
+            time.sleep(0.05)
+        return not mods_held()
 
     def focused(self):
         if self.dry:
@@ -56,9 +120,10 @@ class Typer:
         except Exception:
             return False
 
-    def replace(self, new_text):
+    def replace(self, new_text, guard=False):
         new_text = new_text.replace("\r", " ").replace("\n", " ").strip()
         if new_text == self.shown:
+            self.action = "same"
             return True
         if not self.focused():
             return False
@@ -68,6 +133,16 @@ class Typer:
         p = 0
         while p < n and old[p] == new_text[p]:
             p += 1
+        # финальный текст, сильно расходящийся с уже напечатанным живым текстом:
+        # не стирать всё и не перепечатывать заново — оставить живой текст.
+        if guard and old and p < max(1, int(len(old) * 0.55)):
+            self.action = "kept"
+            log(f"final differs too much (prefix={p}/{len(old)}) — live text kept")
+            return True
+        if not self.wait_mods(2.0):
+            return False
+        if not self.focused():
+            return False
         # не оставлять полуслово: удаляем до границы слова, если хвост меняется
         if p < len(old) and p > 0 and (p < len(new_text)) and not old[p - 1].isspace():
             # если символ на границе расходится, откатимся к предыдущему пробелу
@@ -90,6 +165,7 @@ class Typer:
             if not self._run(["ydotool", "key", "--key-delay", "0"] + YD_CTRL_V, timeout=3):
                 return False
         self.shown = new_text
+        self.action = "applied"
         log(f"updated shown={len(self.shown)} (prefix={p}, del={tail_del}, add={len(add)})")
         return True
 
@@ -97,6 +173,8 @@ class Typer:
         if not self.shown:
             return True
         if not self.focused():
+            return False
+        if not self.wait_mods(2.0):
             return False
         args = ["ydotool", "key", "--key-delay", "2"]
         for _ in range(len(self.shown)):
@@ -140,16 +218,17 @@ def main():
                         final = f.read().strip()
                 except OSError:
                     pass
-                deadline = time.time() + 1.5
+                deadline = time.time() + 2.5
                 ok = False
                 while True:
-                    ok = typer.replace(final)
+                    ok = typer.replace(final, guard=True)
                     if ok or time.time() >= deadline:
                         break
                     time.sleep(0.05)
+                result = ("kept" if typer.action == "kept" else "applied") if ok else "uncleared"
                 try:
                     with open(a.result, "w", encoding="utf-8") as f:
-                        f.write("applied" if ok else "uncleared")
+                        f.write(result)
                 except OSError:
                     pass
                 try:
