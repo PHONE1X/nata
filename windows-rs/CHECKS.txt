@@ -1,0 +1,37 @@
+Nata · независимая копия, результаты проверок
+test cli::tests::arguments ... ok
+test core::tests::gain ... ok
+test core::tests::keys ... ok
+test core::tests::samples ... ok
+test core::tests::file_roundtrip ... ok
+test disk_audio::tests::choose_and_preserve ... ok
+test learn::tests::failure_keeps_pending_and_disabled_is_noop ... ok
+test engine::tests::stream_words_joins_and_marks ... ok
+test pipeline::tests::explicit_whisper_missing_executable ... ok
+test learn::tests::evidence ... ok
+test pipeline::tests::silent_input_does_not_call_stt ... ok
+test engine::tests::refuses_bad_download ... ok
+test pipeline::tests::no_external_fallback_without_opt_in ... ok
+test punct::tests::first_subtoken_only_and_shape_validation ... ok
+test punct::tests::install_download_smoke ... ignored
+test punct::tests::hash_failure_leaves_original ... ok
+test punct::tests::real_model_smoke ... ignored
+test punct::tests::preserves_words_and_protected_tokens ... ok
+test core::tests::polish ... ok
+test learn::tests::learns_once_and_switches ... ok
+test queue::tests::never_delete_unknown_files ... ok
+test disk_audio::tests::exact_chunks_and_recovery ... ok
+test server::tests::multipart ... ok
+test server::tests::rejects_browser_and_limits ... ok
+test queue::tests::recovery_queue_and_completion ... ok
+test disk_audio::tests::resampling_phase ... ok
+test service::tests::real_mock_multipart ... ok
+test disk_audio::tests::one_hour_sparse_dual_track ... ok
+test pipeline::tests::whisper_two_chunks_real_ffmpeg_and_spaced_executable ... ok
+test result: ok. 27 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.52s
+Windows x64 MSVC — check
+    Finished `release` profile [optimized] target(s) in 1.02s
+Windows x64 GNU — link
+    Finished `release` profile [optimized] target(s) in 12.60s
+EXE: PE32+ executable for MS Windows 5.02 (GUI), x86-64 (stripped to external PDB), 9 sections
+EXE не включён в архив исходников

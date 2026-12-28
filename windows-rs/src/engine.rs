@@ -162,23 +162,27 @@ pub fn spawn_stream(
     lang: String,
     threads: usize,
     status: impl Fn(&str) + Send + 'static,
-) -> Result<mpsc::Sender<StreamMsg>> {
+) -> Result<mpsc::SyncSender<StreamMsg>> {
     for (name, len, hash) in FILES {
         verify(&dir.join(name), len, hash)
             .with_context(|| format!("Проверьте установку TinyASR: {name}"))?;
     }
     let (asr, vad) = (dir.join(FILES[0].0), dir.join(FILES[1].0));
-    let (tx, rx) = mpsc::channel::<StreamMsg>();
+    let (tx, rx) = mpsc::sync_channel::<StreamMsg>(8);
     std::thread::spawn(move || {
         let r = (|| -> Result<()> {
             let mut m = tinyasr::Models::load_file(asr, vad).map_err(anyhow::Error::msg)?;
             m.set_threads(threads.clamp(1, 16));
-            let mut opt = tinyasr::Options::default();
-            opt.beam = 4;
-            opt.low_cpu = true;
-            let mut s = tinyasr::Session::new(&m, &lang, opt).map_err(anyhow::Error::msg)?;
+            let opt = || {
+                let mut opt = tinyasr::Options::default();
+                opt.beam = 4;
+                opt.low_cpu = true;
+                opt
+            };
+            let mut s = tinyasr::Session::new(&m, &lang, opt()).map_err(anyhow::Error::msg)?;
             let (mut committed, mut visible) = (Vec::new(), Vec::new());
             // лёгкий паддинг в начале, чтобы не срезалось первое слово
+            let mut frames = 0usize;
             let _ = apply_stream(&s.push(&[0.0; 6400]), &mut committed, &mut visible);
             while let Ok(msg) = rx.recv() {
                 match msg {
@@ -186,6 +190,15 @@ pub fn spawn_stream(
                         if pcm.is_empty() {
                             continue;
                         }
+                        // Bound upstream preview state as well as the channel. Final STT always reads disk.
+                        if frames >= 16000 * 60 {
+                            s = tinyasr::Session::new(&m, &lang, opt())
+                                .map_err(anyhow::Error::msg)?;
+                            committed.clear();
+                            visible.clear();
+                            frames = 0;
+                        }
+                        frames += pcm.len();
                         let text = apply_stream(&s.push(&pcm), &mut committed, &mut visible);
                         status(&text);
                     }

@@ -8,11 +8,13 @@ pub enum Backend {
     TinyAsr,
     GigaAm,
     OpenRouter,
+    Whisper,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Polish {
     Off,
     Rules,
+    Small,
     Gemini,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -35,6 +37,14 @@ pub struct Settings {
     pub repeats: bool,
     /// Живой предпросмотр (TinyASR streaming) — отдельная опция, выше CPU.
     pub streaming: bool,
+    pub fallback_device: String,
+    pub chunk_seconds: u32,
+    pub whisper_cli: String,
+    pub whisper_model: String,
+    pub ffmpeg: String,
+    pub whisper_filter: bool,
+    pub whisper_fallback: bool,
+    pub learn: crate::learn::LearnSettings,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -55,6 +65,14 @@ impl Default for Settings {
             fillers: true,
             repeats: true,
             streaming: false,
+            fallback_device: String::new(),
+            chunk_seconds: 30,
+            whisper_cli: String::new(),
+            whisper_model: String::new(),
+            ffmpeg: String::new(),
+            whisper_filter: true,
+            whisper_fallback: false,
+            learn: Default::default(),
         }
     }
 }
@@ -64,6 +82,11 @@ impl Settings {
             bail!("Неизвестная версия конфига: {}", self.schema)
         }
         parse_hotkey(&self.hotkey)?;
+        self.learn.validate()?;
+        anyhow::ensure!(
+            (5..=120).contains(&self.chunk_seconds),
+            "Длина куска 5–120 с"
+        );
         if !(1..=16).contains(&self.threads)
             || !(-80.0..=-5.).contains(&self.threshold_db)
             || !(-35.0..=-2.).contains(&self.target_db)
