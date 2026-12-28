@@ -85,6 +85,13 @@ fn local_whisper_ready() -> bool {
     p.is_file()
 }
 
+fn rupunct_ready() -> bool {
+    let d = home_dir().join(".local/share/whisper-dictate/rupunct");
+    d.join("venv/bin/python").is_file()
+        && d.join("polish-rupunct.py").is_file()
+        && d.join("rupunct_small_int8.onnx").is_file()
+}
+
 /// Однокнопочная настройка: выбирает рабочий STT (локальный сервер → OpenRouter
 /// по ключу → локальный whisper) и чистку (Gemini по ключу → локальные правила).
 fn quick_setup(also_bind: bool, local_only: bool) -> Result<String, String> {
@@ -121,9 +128,22 @@ fn quick_setup(also_bind: bool, local_only: bool) -> Result<String, String> {
         lines.push("STT: не выбран — нет локального сервера и ключа OpenRouter. Добавь ключ на странице «API-ключи» и нажми ещё раз.".into());
     }
     if local_only {
-        let mode = if config::get("POLISH", "off") == "rules" { "rules" } else { "off" };
+        let mode = if rupunct_ready() {
+            "small"
+        } else if config::get("POLISH", "off") == "rules" {
+            "rules"
+        } else {
+            "off"
+        };
         changes.push(("POLISH".into(), mode.into()));
-        lines.push(format!("Чистка: {mode}; текст в Gemini не отправляется. Облачный режим можно включить отдельно."));
+        let what = if mode == "small" {
+            "RUPunct Small — локальная пунктуация/регистр"
+        } else if mode == "rules" {
+            "локальные правила"
+        } else {
+            "без чистки"
+        };
+        lines.push(format!("Чистка: {what}; текст в Gemini не отправляется. Облачный режим можно включить отдельно."));
     } else if gemini_key_present() {
         changes.push(("POLISH".into(), "on".into()));
         lines.push("Чистка: Gemini (облако) — ключ Google найден".into());
@@ -175,14 +195,18 @@ fn overview() -> gtk::Box {
         let out_label = qout_a.clone();
         ui::job(b, &out_label, move || quick_setup(bind, false));
     });
-    let inst = ui::action(&quick, "Установить TinyASR и включить полностью локальную диктовку");
+    let inst = ui::action(&quick, "Установить и настроить всё локально: TinyASR + RUPunct Small (1 клик)");
     let ibind = bind_box.clone();
     let qout_b = qout.clone();
     inst.connect_clicked(move |b| {
         let bind = ibind.is_active();
         let out_label = qout_b.clone();
         ui::job(b, &out_label, move || {
-            let mut msg = runtime::setup(&["tinyasr", "install"])?;
+            let mut msg = String::new();
+            msg.push_str("Устанавливаю локальный TinyASR (~40 МБ, сборка Rust)…\n");
+            msg.push_str(&runtime::setup(&["tinyasr", "install"])?);
+            msg.push_str("\nУстанавливаю RUPunct Small (~30 МБ, onnxruntime+tokenizers в venv)…\n");
+            msg.push_str(&runtime::setup(&["rupunct", "install"])?);
             msg.push('\n');
             msg.push_str(&quick_setup(bind, true)?);
             Ok(msg)
@@ -196,7 +220,7 @@ fn overview() -> gtk::Box {
         l.set_halign(gtk::Align::Start);
         quick.append(&l);
     }
-    ui::note(&quick, "Ключ OpenRouter нужен только если нет локального STT-сервера (облачное распознавание). Ключ Google AI Studio включает облачную чистку Gemini; без него работает локальная чистка правилами.");
+    ui::note(&quick, "Ключ OpenRouter нужен только если нет локального STT-сервера (облачное распознавание). Ключ Google AI Studio включает облачную чистку Gemini; без ключей работает локальная связка TinyASR + RUPunct Small (или правила).");
     let g = ui::group(&p, "Автонастройка");
     ui::note(&g,"План только читает сведения о системе. Применение может скачать модели, изменить распознавание и запросить установку ускорителя. После применения заново откройте настройки, чтобы перечитать изменённые значения.");
     let out = ui::output(&g);

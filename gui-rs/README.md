@@ -61,4 +61,4 @@ python3 install.py
 
 ## Установка локального TinyASR из GUI (28.12.2026)
 
-Кнопка «Установить локальный TinyASR и настроить всё (1 клик)» на Обзоре и «Установить и запустить локальный TinyASR» на Распознавании вызывают `whisper-dictate-setup tinyasr install` (исходники ~3 МБ, модель ~40 МБ, сборка Rust-библиотеки, юнит tinyasr-stt на :19002), затем сразу выбирают TinyASR и чистку (Gemini при ключе Google, иначе локальные правила). Нужны установленные rust/cargo, git, ffmpeg.
+Кнопка «Установить и настроить всё локально: TinyASR + RUPunct Small (1 клик)» на Обзоре и «Установить и запустить локальный TinyASR» на Распознавании вызывают `whisper-dictate-setup tinyasr install` (исходники ~3 МБ, модель ~40 МБ, сборка Rust-библиотеки, юнит tinyasr-stt на :19002) и `whisper-dictate-setup rupunct install` (~30 МБ + venv onnxruntime/tokenizers), затем сразу выбирают TinyASR и чистку RUPunct Small (`POLISH=small`). Нужны установленные rust/cargo, git, ffmpeg и python3.
