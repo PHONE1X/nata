@@ -276,6 +276,26 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.paths["result"].read_text(), "uncleared")
         self.assertEqual(self.buf(), "черновик")
 
+    def test_rapid_updates_and_focus_flaps_never_duplicate(self):
+        p = self.start()
+        words = ["раз", "два", "три", "четыре", "пять", "шесть", "семь", "восемь",
+                 "девять", "десять", "одиннадцать", "двенадцать"]
+        text = ""
+        for i, w in enumerate(words):
+            text = (text + " " + w).strip()
+            self.set_state(text)
+            if i in (3, 7):
+                self.set_focus("0xBBB")
+            if i == 5:
+                self.set_focus("0xAAA")
+            time.sleep(0.05)
+        self.set_focus("0xAAA")
+        # после паузы фокуса и серии обновлений текст должен догнать последний
+        self.wait_for(lambda: self.buf() == text, timeout=6.0, msg="catch up final draft")
+        self.set_final(text + ".")
+        self.assertEqual(self.wait_result(p), "applied")
+        self.assertEqual(self.buf(), text + ".")
+
     def test_partial_delete_then_failed_paste_is_uncertain_and_not_retried(self):
         p = self.start()
         self.set_state("привет мир")
