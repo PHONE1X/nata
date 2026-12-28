@@ -1866,6 +1866,9 @@ function dictate_transcribe --argument-names wav out seq
 end
 
 function dictate_save_failed --argument-names seq wav spec text
+    if test -f $DICT_DIR/live.pid
+        printf 'fail\n' > $DICT_DIR/stream.clear 2>/dev/null
+    end
     # Задание, которое whisper не осилил даже с повторами. Не выбрасываем
     # ничего: запись остаётся на диске, распознанная часть — в буфере обмена
     # и в файле рядом с ней. Повторить: whisper-dictate --retry-failed
@@ -2038,11 +2041,15 @@ function dictate_process_job --argument-names job
     # вставляем как обычно, никакой разницы для пользователя. Если нет —
     # не дёргаем фокус ради вставки, а откладываем текст до момента, когда
     # пользователь сам туда вернётся (или до таймаута — см. dictate_run_pending_watcher).
-    dictate_stream_wait_cleared
+    dictate_stream_finish "$text"
+    set -l stream_applied $DICTATE_STREAM_APPLIED
     set -l cur (wd_wm_active_address)
     set -l defer true
     set -l defer_reason "target not focused (cur=$cur)"
-    if test -z "$addr"; or test "$cur" = "$addr"
+    if test "$stream_applied" = 1
+        set defer false
+        dictate_log "JOB $seq done (final text updated in place via streaming)"
+    else if test -z "$addr"; or test "$cur" = "$addr"
         dictate_insert_text "$text" "$addr"
         if test $status -eq 2
             # Зажаты модификаторы (или фокус уехал, пока их ждали): вставлять
@@ -2149,7 +2156,7 @@ function dictate_stream_cleanup
         end
         rm -f $DICT_DIR/$pf
     end
-    rm -f $DICT_DIR/stream.stop $DICT_DIR/stream.clear $DICT_DIR/stream.cleared $DICT_DIR/stream.txt
+    rm -f $DICT_DIR/stream.stop $DICT_DIR/stream.clear $DICT_DIR/stream.cleared $DICT_DIR/stream.txt $DICT_DIR/stream.final $DICT_DIR/stream.final.tmp $DICT_DIR/stream.result
 end
 
 function dictate_stream_start --argument-names wav seq target
@@ -2169,7 +2176,8 @@ function dictate_stream_start --argument-names wav seq target
     test -f $live; or set live $HOME/.local/share/whisper-dictate/stream_live.py
     if test -f $live
         setsid python3 $live --state $state --target "$target" \
-            --clear $DICT_DIR/stream.clear --cleared $DICT_DIR/stream.cleared >/dev/null 2>&1 &
+            --clear $DICT_DIR/stream.clear --final $DICT_DIR/stream.final \
+            --result $DICT_DIR/stream.result >/dev/null 2>&1 &
         echo $last_pid > $DICT_DIR/live.pid
     end
 end
@@ -2178,21 +2186,33 @@ function dictate_stream_stop --argument-names mode
     test -f $DICT_DIR/stream.pid; or return 0
     test -n "$mode"; or set mode done
     printf '%s\n' $mode > $DICT_DIR/stream.stop
-    # live-печати: стереть уже набранный промежуточный текст, затем финальная
-    # вставка Nata вставит итог в то же окно.
-    printf '%s\n' $mode > $DICT_DIR/stream.clear
+    if test "$mode" = cancel
+        printf 'cancel\n' > $DICT_DIR/stream.clear
+    end
 end
 
-function dictate_stream_wait_cleared
+# Финальный текст: отдать live-помощнику, чтобы он обновил набранный в
+# целевом окне промежуточный текст НА МЕСТЕ (обычно лишь хвост), без
+# «стереть всё и напечатать заново». Если получилось — DICTATE_STREAM_APPLIED=1,
+# и обычная вставка пропускается. Иначе — fallback на обычную вставку.
+function dictate_stream_finish --argument-names text
+    set -g DICTATE_STREAM_APPLIED 0
     test -f $DICT_DIR/live.pid; or return 0
+    printf '%s' "$text" > $DICT_DIR/stream.final.tmp 2>/dev/null
+    and mv -f $DICT_DIR/stream.final.tmp $DICT_DIR/stream.final 2>/dev/null
     for i in (seq 150)
-        test -f $DICT_DIR/stream.cleared; and break
+        test -f $DICT_DIR/stream.result; and break
         sleep 0.02
     end
-    if test -f $DICT_DIR/stream.cleared; and test (cat $DICT_DIR/stream.cleared 2>/dev/null) = uncleared
-        dictate_log "STREAM: live text not cleared (целевое окно не в фокусе)"
+    set -l r ""
+    test -f $DICT_DIR/stream.result; and set r (cat $DICT_DIR/stream.result 2>/dev/null | string trim)
+    if test "$r" = applied
+        set -g DICTATE_STREAM_APPLIED 1
+    else if test "$r" = uncleared
+        dictate_log "STREAM: final text not updated in place (целевое окно не в фокусе)"
     end
-    rm -f $DICT_DIR/live.pid $DICT_DIR/stream.clear $DICT_DIR/stream.cleared $DICT_DIR/stream.txt $DICT_DIR/stream.stop
+    rm -f $DICT_DIR/stream.result $DICT_DIR/stream.final $DICT_DIR/stream.final.tmp \
+        $DICT_DIR/stream.clear $DICT_DIR/stream.txt $DICT_DIR/stream.stop $DICT_DIR/live.pid
 end
 
 # ──────────────────────────── старт / стоп ─────────────────────────────────

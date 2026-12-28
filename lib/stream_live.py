@@ -123,25 +123,47 @@ def main():
     ap.add_argument("--state", required=True)
     ap.add_argument("--target", default="")
     ap.add_argument("--clear", required=True)
-    ap.add_argument("--cleared", required=True)
+    ap.add_argument("--final", required=True)
+    ap.add_argument("--result", required=True)
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
     typer = Typer(a.target, a.dry)
     last_update = 0.0
     try:
         while True:
-            if os.path.exists(a.clear):
-                # подождать, пока целевое окно снова в фокусе (до 1.5с)
+            if os.path.exists(a.final):
+                # финальный текст от Nata: обновить живой текст на месте
+                # (только изменившийся хвост), а не стирать и печатать заново.
+                final = ""
+                try:
+                    with open(a.final, encoding="utf-8") as f:
+                        final = f.read().strip()
+                except OSError:
+                    pass
                 deadline = time.time() + 1.5
+                ok = False
+                while True:
+                    ok = typer.replace(final)
+                    if ok or time.time() >= deadline:
+                        break
+                    time.sleep(0.05)
+                try:
+                    with open(a.result, "w", encoding="utf-8") as f:
+                        f.write("applied" if ok else "uncleared")
+                except OSError:
+                    pass
+                try:
+                    os.unlink(a.final)
+                except OSError:
+                    pass
+                return 0 if ok else 2
+            if os.path.exists(a.clear):
+                # отмена записи: стереть живой текст и выйти
                 ok = typer.clear()
+                deadline = time.time() + 1.2
                 while not ok and time.time() < deadline:
                     time.sleep(0.05)
                     ok = typer.clear()
-                try:
-                    with open(a.cleared, "w", encoding="utf-8") as f:
-                        f.write("ok" if ok else "uncleared")
-                except OSError:
-                    pass
                 try:
                     os.unlink(a.clear)
                 except OSError:
