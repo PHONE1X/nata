@@ -4,6 +4,18 @@
 
 Ветка **`no-translate`** — актуальная версия без перевода и без «эмоциональных» режимов: распознанный русский текст вставляется как есть. В `master` лежит старая версия с переводом/эмодзи.
 
+**Windows-порт:** ветка [`windows-port`](https://github.com/PHONE1X/nata/tree/windows-port) — нативный Rust-проект `windows-rs/` (egui, WASAPI, трей, Ctrl+Alt+U, встроенный TinyASR, Windows Credential Manager). Сборка: Rust MSVC + VS Build Tools, `cargo build --release --locked`; подробности в `windows-rs/README.md` этой ветки.
+
+---
+
+## Скриншоты
+
+| Обзор | Распознавание |
+|---|---|
+| ![Обзор](docs/screenshots/overview.png) | ![Распознавание](docs/screenshots/recognition.png) |
+| **Чистка текста и обучение правил** | **API-ключи** |
+| ![Чистка текста](docs/screenshots/polish.png) | ![API-ключи](docs/screenshots/keys.png) |
+
 ---
 
 ## Возможности
