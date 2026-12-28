@@ -2156,6 +2156,7 @@ function dictate_stream_start --argument-names wav seq target
     test "$STREAMING" = on; or return 0
     command -q python3; or return 0
     set -l script $WD_LIBDIR/tinyasr_stream.py
+    test -f $script; or set script $HOME/.local/share/whisper-dictate/tinyasr_stream.py
     test -f $script; or return 0
     dictate_stream_cleanup
     set -l state $DICT_DIR/stream.txt
@@ -2165,6 +2166,7 @@ function dictate_stream_start --argument-names wav seq target
     # 28.12.2026: живой текст печатается прямо в целевом окне (не в отдельном
     # окне предпросмотра). Если фокус ушёл из целевого окна — обновления ждут.
     set -l live $WD_LIBDIR/stream_live.py
+    test -f $live; or set live $HOME/.local/share/whisper-dictate/stream_live.py
     if test -f $live
         setsid python3 $live --state $state --target "$target" \
             --clear $DICT_DIR/stream.clear --cleared $DICT_DIR/stream.cleared >/dev/null 2>&1 &
