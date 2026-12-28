@@ -1,0 +1,739 @@
+use crate::{
+    platform::{self as os, Provider, Target, TrayEvent},
+    recorder::{self, Recorder},
+};
+use anyhow::{Context, Result, anyhow, bail};
+use eframe::egui::{self, ViewportCommand};
+use nata_windows::{
+    core::{self, Backend, Polish, Settings},
+    engine::{self, Engine},
+    service,
+};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use zeroize::Zeroize;
+#[derive(Clone)]
+struct Paths {
+    config: PathBuf,
+    models: PathBuf,
+    rules: PathBuf,
+    log: PathBuf,
+}
+impl Paths {
+    fn new() -> Result<Self> {
+        let a = PathBuf::from(env::var_os("APPDATA").context("Нет APPDATA")?).join("Nata");
+        let l =
+            PathBuf::from(env::var_os("LOCALAPPDATA").context("Нет LOCALAPPDATA")?).join("Nata");
+        Ok(Self {
+            config: a.join("config.json"),
+            rules: a.join("polish-rules.tsv"),
+            models: l.join("models"),
+            log: l.join("dictate.log"),
+        })
+    }
+}
+fn log(p: &Path, event: &str) {
+    if let Some(d) = p.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    if fs::metadata(p).is_ok_and(|m| m.len() > 256 * 1024) {
+        let old = p.with_extension("log.1");
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(p, old);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(
+            f,
+            "{} {event}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        );
+    }
+}
+#[derive(Default)]
+struct Status {
+    phase: String,
+    last: String,
+    last_meta: String,
+    note: String,
+}
+type State = Arc<Mutex<Status>>;
+type Config = Arc<RwLock<Settings>>;
+fn note(s: &State, ctx: &egui::Context, msg: impl Into<String>) {
+    s.lock().unwrap().note = msg.into();
+    ctx.request_repaint();
+}
+pub fn run() -> Result<()> {
+    let _instance = os::Instance::new()?;
+    let p = Paths::new()?;
+    let settings = Settings::load(&p.config)?;
+    let hide = env::args().skip(1).any(|s| s == "--tray");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Nata · Диктовка")
+            .with_inner_size([850., 590.])
+            .with_min_inner_size([495., 390.])
+            .with_visible(!hide),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Nata · Диктовка",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, p, settings)?))),
+    )
+    .map_err(|e| anyhow!("{e}"))
+}
+struct App {
+    p: Paths,
+    edit: Settings,
+    active: Config,
+    state: State,
+    tray: Arc<os::Tray>,
+    quit: Arc<AtomicBool>,
+    tab: usize,
+    msg: String,
+    devices: Vec<String>,
+    tsv: String,
+    a: String,
+    b: String,
+    or_key: String,
+    ai_key: String,
+    or_ok: bool,
+    ai_ok: bool,
+    auto: bool,
+    installing: Arc<AtomicBool>,
+    learning: Arc<AtomicBool>,
+    suggestions: Arc<Mutex<Option<String>>>,
+    busy: Arc<AtomicBool>,
+    history: String,
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::SeqCst);
+        self.tray.exit();
+        self.or_key.zeroize();
+        self.ai_key.zeroize();
+    }
+}
+impl App {
+    fn new(ctx: &egui::Context, p: Paths, s: Settings) -> Result<Self> {
+        ctx.set_visuals(egui::Visuals::dark());
+        let (active, state) = (
+            Arc::new(RwLock::new(s.clone())),
+            Arc::new(Mutex::new(Status {
+                phase: "Готова".into(),
+                ..Default::default()
+            })),
+        );
+        let (tx, rx) = mpsc::channel();
+        let tray = Arc::new(os::tray(s.hotkey.clone(), tx)?);
+        let quit = Arc::new(AtomicBool::new(false));
+        let (qt, st, ac, ct, path, tr) = (
+            quit.clone(),
+            state.clone(),
+            active.clone(),
+            ctx.clone(),
+            p.clone(),
+            tray.clone(),
+        );
+        let (rt, rr) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy_rt = busy.clone();
+        let busy_events = busy.clone();
+        thread::spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                match ev {
+                    TrayEvent::Toggle(t, at) => {
+                        if !busy_events.load(Ordering::Acquire) {
+                            let _ = rt.send((t, at));
+                        }
+                    }
+                    TrayEvent::Notice(s) => note(&st, &ct, s),
+                    TrayEvent::Show => {
+                        os::show_main_window();
+                        ct.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ct.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ct.send_viewport_cmd(ViewportCommand::Focus);
+                        ct.request_repaint();
+                    }
+                    TrayEvent::Quit => {
+                        qt.store(true, Ordering::SeqCst);
+                        ct.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ct.send_viewport_cmd(ViewportCommand::Close);
+                        ct.request_repaint();
+                        break;
+                    }
+                }
+            }
+        });
+        let (st, ct, qt) = (state.clone(), ctx.clone(), quit.clone());
+        thread::spawn(move || work(rr, tr, st, ct, qt, ac, path, busy_rt));
+        let tsv = match fs::read_to_string(&p.rules) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            p,
+            edit: s,
+            active,
+            state,
+            tray,
+            quit,
+            tab: 0,
+            msg: String::new(),
+            devices: vec![],
+            tsv,
+            a: String::new(),
+            b: String::new(),
+            or_key: String::new(),
+            ai_key: String::new(),
+            auto: os::autostart_status(),
+            or_ok: os::read_key(Provider::Router).is_ok(),
+            ai_ok: os::read_key(Provider::Google).is_ok(),
+            installing: Arc::new(AtomicBool::new(false)),
+            learning: Arc::new(AtomicBool::new(false)),
+            suggestions: Arc::new(Mutex::new(None)),
+            busy,
+            history: String::new(),
+        })
+    }
+    fn result(&mut self, r: Result<()>, ok: &str) {
+        self.msg = match r {
+            Ok(()) => ok.to_owned(),
+            Err(e) => format!("Ошибка: {e:#}"),
+        }
+    }
+    fn save(&mut self) -> Result<()> {
+        self.edit.validate()?;
+        let mut ac = self.active.write().unwrap();
+        let old = ac.hotkey.clone();
+        self.tray.bind(&self.edit.hotkey)?;
+        if let Err(e) = self.edit.save(&self.p.config) {
+            let _ = self.tray.bind(&old);
+            return Err(e);
+        }
+        *ac = self.edit.clone();
+        Ok(())
+    }
+    fn install(&self, ctx: &egui::Context) {
+        if self.installing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (p, ct, st, flag, ac) = (
+            self.p.clone(),
+            ctx.clone(),
+            self.state.clone(),
+            self.installing.clone(),
+            self.active.clone(),
+        );
+        thread::spawn(move || {
+            let r = (|| -> Result<()> {
+                engine::install(&p.models, |name| {
+                    note(&st, &ct, format!("Загрузка и проверка: {name}"))
+                })?;
+                let mut cfg = ac.write().unwrap();
+                let mut next = cfg.clone();
+                next.backend = Backend::TinyAsr;
+                next.save(&p.config)?;
+                *cfg = next;
+                Ok(())
+            })();
+            flag.store(false, Ordering::Release);
+            note(
+                &st,
+                &ct,
+                match r {
+                    Ok(()) => "TinyASR выбран; три модели проверены. Можно диктовать.".into(),
+                    Err(e) => format!("TinyASR: {e:#}"),
+                },
+            );
+        });
+    }
+    fn tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        match self.tab {
+            0 => {
+                ui.heading("Обзор");
+                ui.label("Откройте поле ввода в другом приложении. Нажмите хоткей, надиктуйте, нажмите ещё раз.");
+                let st = self.state.lock().unwrap();
+                ui.strong(format!(
+                    "{}    •    {}",
+                    st.phase,
+                    self.active.read().unwrap().hotkey
+                ));
+                ui.label(&st.note);
+                ui.separator();
+                ui.label("Последняя диктовка (только в памяти)");
+                ui.label(&st.last_meta);
+                ui.label(&st.last);
+                if !st.last.is_empty() && ui.button("Скопировать результат").clicked()
+                {
+                    ctx.copy_text(st.last.clone());
+                }
+                drop(st);
+                ui.separator();
+                ui.label("Локальная установка загружает три файла из закреплённой версии TinyASR. Диктовка останется на ПК при выключенном Gemini.");
+                if ui
+                    .add_enabled(
+                        !self.installing.load(Ordering::Acquire),
+                        egui::Button::new("Установить локальный TinyASR и настроить всё"),
+                    )
+                    .clicked()
+                {
+                    self.edit.backend = Backend::TinyAsr;
+                    self.install(ctx);
+                }
+            }
+            1 => {
+                ui.heading("Распознавание");
+                ui.label("Куда отправлять звук");
+                for (b, n) in [
+                    (
+                        Backend::TinyAsr,
+                        "TinyASR • внутри программы, без Python и сети",
+                    ),
+                    (Backend::GigaAm, "GigaAM • ваш сервер 127.0.0.1:19001"),
+                    (Backend::OpenRouter, "OpenRouter • запись уйдёт в облако"),
+                ] {
+                    ui.radio_value(&mut self.edit.backend, b, n);
+                }
+                ui.separator();
+                if self.edit.backend == Backend::TinyAsr {
+                    ui.label(if engine::ready(&self.p.models) {
+                        "Модели на диске (SHA-256 проверяется при загрузке)"
+                    } else {
+                        "Нужны модели TinyASR"
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut self.edit.threads, 1..=16).text("потоков TinyASR"),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.installing.load(Ordering::Acquire),
+                            egui::Button::new("Установить / проверить локальные модели"),
+                        )
+                        .clicked()
+                    {
+                        self.install(ctx);
+                    }
+                }
+                if self.edit.backend == Backend::OpenRouter {
+                    ui.label("ID STT-модели OpenRouter");
+                    ui.text_edit_singleline(&mut self.edit.openrouter_model);
+                }
+                if self.edit.backend == Backend::GigaAm {
+                    ui.label("Сервер должен быть запущен отдельно. Порт не устанавливает GigaAM и не переходит незаметно в облако.");
+                    if ui.button("Проверить /health").clicked() {
+                        let (s, c) = (self.state.clone(), ctx.clone());
+                        thread::spawn(move || {
+                            note(
+                                &s,
+                                &c,
+                                match service::health() {
+                                    Ok(()) => "GigaAM: /health отвечает".into(),
+                                    Err(e) => format!("GigaAM: {e:#}"),
+                                },
+                            );
+                        });
+                    }
+                }
+                ui.label("Язык записи");
+                ui.horizontal(|ui| {
+                    for l in ["ru", "en", "uk"] {
+                        ui.selectable_value(&mut self.edit.language, l.into(), l);
+                    }
+                });
+            }
+            2 => {
+                ui.heading("Звук");
+                ui.label("WASAPI • каналы сводятся в моно, затем 16 кГц.");
+                if ui.button("Обновить список микрофонов").clicked() {
+                    match recorder::devices() {
+                        Ok(d) => {
+                            self.devices = d;
+                            self.msg = "Список обновлён".into()
+                        }
+                        Err(e) => self.msg = e.to_string(),
+                    }
+                }
+                egui::ComboBox::from_id_salt("mic")
+                    .selected_text(if self.edit.device.is_empty() {
+                        "Системный по умолчанию"
+                    } else {
+                        &self.edit.device
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.edit.device,
+                            String::new(),
+                            "Системный по умолчанию",
+                        );
+                        for d in &self.devices {
+                            ui.selectable_value(&mut self.edit.device, d.clone(), d);
+                        }
+                    });
+                ui.checkbox(&mut self.edit.boost, "Усиливать тихую запись");
+                ui.add(
+                    egui::Slider::new(&mut self.edit.threshold_db, -80.0..=-5.)
+                        .text("порог, дБ RMS"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.edit.target_db, -35.0..=-2.).text("цель, дБ RMS"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.edit.max_gain_db, 0.0..=30.)
+                        .text("максимум усиления, дБ"),
+                );
+                ui.label("Непрерывная запись до 120 с. FFmpeg не требуется.");
+            }
+            3 => {
+                ui.heading("Чистка текста");
+                for (v, t) in [
+                    (Polish::Off, "Без чистки"),
+                    (Polish::Rules, "Локальные правила"),
+                    (
+                        Polish::Gemini,
+                        "Gemini: отправлять распознанный текст в Google",
+                    ),
+                ] {
+                    ui.radio_value(&mut self.edit.polish, v, t);
+                }
+                ui.label("Модель Google AI Studio");
+                ui.text_edit_singleline(&mut self.edit.gemini_model);
+                ui.checkbox(
+                    &mut self.edit.fillers,
+                    "В режиме правил убирать слова-паразиты",
+                );
+                ui.checkbox(&mut self.edit.repeats, "Убирать соседние повторы");
+                ui.collapsing("Мои правила TSV",|ui|{ui.label("Одна строка: образец → Tab → замена; /regex/ поддерживается, замена буквальная. Порядок: TSV, филлеры, повторы, пунктуация.");ui.add(egui::TextEdit::multiline(&mut self.tsv).code_editor().desired_rows(5));if ui.button("Проверить и сохранить TSV").clicked(){let r=core::rules("пример",&self.tsv,&self.edit).and_then(|_|core::atomic(&self.p.rules,self.tsv.as_bytes()));self.result(r,"Правила сохранены");}});
+                ui.collapsing("Предложить правило через Gemini",|ui|{ui.label("Поля ниже отправляются Google только по кнопке. Ничего не применяется автоматически.");ui.label("Распознано");ui.text_edit_multiline(&mut self.a);ui.label("Должно быть");ui.text_edit_multiline(&mut self.b);
+ if ui.add_enabled(!self.learning.load(Ordering::Acquire),egui::Button::new("Отправить пару в Google")).clicked(){self.learning.store(true,Ordering::Release);let(a,b,m,st,ct,flag,q)=(self.a.clone(),self.b.clone(),self.edit.gemini_model.clone(),self.state.clone(),ctx.clone(),self.learning.clone(),self.suggestions.clone());thread::spawn(move||{let r=os::read_key(Provider::Google).and_then(|k|service::suggest(&k,&m,&a,&b));match r{Ok(t)=>{*q.lock().unwrap()=Some(t);note(&st,&ct,"Предложение готово; проверьте его перед добавлением.")},Err(e)=>note(&st,&ct,e.to_string())}flag.store(false,Ordering::Release);});}
+ let proposal=self.suggestions.lock().unwrap().clone();if let Some(t)=proposal{ui.code(&t);if ui.button("Добавить в черновик TSV (без сохранения)").clicked(){self.tsv.push('\n');self.tsv.push_str(&t);*self.suggestions.lock().unwrap()=None;}}});
+            }
+            4 => {
+                ui.heading("API-ключи");
+                ui.label("Только Диспетчер учётных данных Windows текущего пользователя. Ни argv, ни config.json, ни журнал не содержат ключей.");
+                for (p, name, url, k, exists) in [
+                    (
+                        Provider::Router,
+                        "OpenRouter",
+                        "https://openrouter.ai/settings/keys",
+                        &mut self.or_key,
+                        &mut self.or_ok,
+                    ),
+                    (
+                        Provider::Google,
+                        "Google AI Studio",
+                        "https://aistudio.google.com/apikey",
+                        &mut self.ai_key,
+                        &mut self.ai_ok,
+                    ),
+                ] {
+                    ui.separator();
+                    ui.strong(name);
+                    ui.label(if *exists {
+                        "Сохранён"
+                    } else {
+                        "Не задан"
+                    });
+                    ui.hyperlink_to("Получить ключ", url);
+                    ui.add(egui::TextEdit::singleline(k).password(true));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!k.is_empty(), egui::Button::new("Сохранить ключ"))
+                            .clicked()
+                        {
+                            match os::write_key(p, k) {
+                                Ok(()) => {
+                                    k.zeroize();
+                                    *exists = true;
+                                    self.msg = "Ключ сохранён".into()
+                                }
+                                Err(e) => self.msg = e.to_string(),
+                            }
+                        }
+                        if ui
+                            .add_enabled(*exists, egui::Button::new("Удалить сохранённый ключ"))
+                            .clicked()
+                        {
+                            match os::delete_key(p) {
+                                Ok(()) => {
+                                    *exists = false;
+                                    k.zeroize();
+                                    self.msg = "Ключ удалён".into()
+                                }
+                                Err(e) => self.msg = e.to_string(),
+                            }
+                        }
+                    });
+                }
+            }
+            5 => {
+                ui.heading("Хоткей и трей");
+                ui.label("Ctrl/Alt/Shift/Win + A–Z, цифра или F1–F24, например Ctrl+Alt+U. Занятая комбинация не заменит рабочую.");
+                ui.text_edit_singleline(&mut self.edit.hotkey);
+                let mut v = self.auto;
+                if ui
+                    .checkbox(&mut v, "Открывать Nata в трее при входе в Windows")
+                    .changed()
+                {
+                    let r = os::autostart(v);
+                    if r.is_ok() {
+                        self.auto = v;
+                    }
+                    self.result(r, "Автозапуск обновлён");
+                }
+                ui.label("Крестик скрывает настройки, микрофон не включается. Левый клик по трею открывает окно, правый предлагает выход.");
+            }
+            _ => {
+                ui.heading("Проверка");
+                if ui.button("Проверить локальные компоненты").clicked()
+                {
+                    let (s, c, p) = (self.state.clone(), ctx.clone(), self.p.clone());
+                    thread::spawn(move || {
+                        let n = recorder::devices()
+                            .map(|x| x.len().to_string())
+                            .unwrap_or_else(|e| e.to_string());
+                        let models = engine::FILES
+                            .iter()
+                            .all(|(f, l, h)| engine::verify(&p.models.join(f), *l, h).is_ok());
+                        note(
+                            &s,
+                            &c,
+                            format!(
+                                "Микрофоны WASAPI: {n}; TinyASR SHA-256: {}; GigaAM /health: {}.",
+                                if models {
+                                    "OK"
+                                } else {
+                                    "нет / повреждены"
+                                },
+                                if service::health().is_ok() {
+                                    "OK"
+                                } else {
+                                    "недоступен"
+                                }
+                            ),
+                        );
+                    });
+                }
+                ui.label(format!(
+                    "Конфиг: {}\nМодели: {}\nЖурнал: {}",
+                    self.p.config.display(),
+                    self.p.models.display(),
+                    self.p.log.display()
+                ));
+                if ui.button("Последние 20 событий").clicked() {
+                    self.history = fs::read_to_string(&self.p.log)
+                        .map(|t| t.lines().rev().take(20).collect::<Vec<_>>().join("\n"))
+                        .unwrap_or_else(|_| "Журнал пока пуст".into());
+                }
+                ui.code(&self.history);
+            }
+        }
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        let tabs = [
+            "Обзор",
+            "Распознавание",
+            "Звук",
+            "Чистка и обучение",
+            "API-ключи",
+            "Хоткей",
+            "Проверка",
+        ];
+        if ctx.screen_rect().width() > 675. {
+            egui::SidePanel::left("nav")
+                .resizable(false)
+                .exact_width(166.)
+                .show(ctx, |ui| {
+                    ui.heading("Nata");
+                    ui.label("Голосовая диктовка");
+                    ui.separator();
+                    for (i, t) in tabs.iter().enumerate() {
+                        ui.selectable_value(&mut self.tab, i, *t);
+                    }
+                });
+        } else {
+            egui::TopBottomPanel::top("navsmall").show(ctx, |ui| {
+                egui::ComboBox::from_id_salt("section")
+                    .selected_text(tabs[self.tab])
+                    .show_ui(ui, |ui| {
+                        for (i, t) in tabs.iter().enumerate() {
+                            ui.selectable_value(&mut self.tab, i, *t);
+                        }
+                    });
+            });
+        }
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.installing.load(Ordering::Acquire)
+                            && !self.busy.load(Ordering::Acquire),
+                        egui::Button::new("Сохранить настройки"),
+                    )
+                    .clicked()
+                {
+                    let r = self.save();
+                    self.result(r, "Настройки сохранены");
+                }
+                ui.label(&self.msg);
+            });
+            if self.tab != 0 {
+                ui.label(&self.state.lock().unwrap().note);
+            }
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.tab(ui, ctx));
+        });
+    }
+}
+fn work(
+    rx: mpsc::Receiver<(Option<Target>, Instant)>,
+    tray: Arc<os::Tray>,
+    state: State,
+    ctx: egui::Context,
+    quit: Arc<AtomicBool>,
+    ac: Config,
+    p: Paths,
+    busy: Arc<AtomicBool>,
+) {
+    let mut rec: Option<(Recorder, Instant, Option<Target>, Settings)> = None;
+    let mut model: Option<(usize, Engine)> = None;
+    while !quit.load(Ordering::Acquire) {
+        let ev = rx.recv_timeout(Duration::from_millis(100));
+        let pressed = match ev {
+            Ok((t, at)) if at.elapsed() < Duration::from_secs(1) => Some(t),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            _ => None,
+        };
+        if rec.is_none() {
+            if let Some(target) = pressed {
+                let s = ac.read().unwrap().clone();
+                if s.backend == Backend::TinyAsr && !engine::ready(&p.models) {
+                    note(&state, &ctx, "Сначала установите TinyASR в «Обзоре».");
+                    continue;
+                }
+                if s.backend == Backend::OpenRouter && os::read_key(Provider::Router).is_err() {
+                    note(&state, &ctx, "Сначала сохраните OpenRouter API-ключ.");
+                    continue;
+                }
+                match Recorder::start(&s.device) {
+                    Ok(r) => {
+                        rec = Some((r, Instant::now(), target, s));
+                        state.lock().unwrap().phase = "Идёт запись".into();
+                        tray.tip("Nata • идёт запись");
+                        ctx.request_repaint();
+                        log(&p.log, "record_start");
+                    }
+                    Err(e) => note(&state, &ctx, format!("Микрофон: {e:#}")),
+                }
+            }
+            continue;
+        }
+        if pressed.is_none()
+            && rec.as_ref().unwrap().1.elapsed() < Duration::from_secs(recorder::SECS)
+        {
+            continue;
+        }
+        busy.store(true, Ordering::Release);
+        let (r, start, t, s) = rec.take().unwrap();
+        let seconds = start.elapsed().as_secs_f32();
+        tray.tip("Nata • распознавание");
+        state.lock().unwrap().phase = "Распознавание".into();
+        ctx.request_repaint();
+        let r = (|| -> Result<(String, String)> {
+            let mut pcm = r.finish()?;
+            core::boost(&mut pcm, &s);
+            let raw = match s.backend {
+                Backend::TinyAsr => {
+                    if model.as_ref().is_none_or(|(n, _)| *n != s.threads) {
+                        model = Some((s.threads, Engine::load(&p.models, s.threads)?))
+                    }
+                    model.as_ref().unwrap().1.recognize(&pcm, &s.language)?
+                }
+                Backend::GigaAm => service::giga(core::wav(&pcm), &s.language)?,
+                Backend::OpenRouter => service::router(
+                    &os::read_key(Provider::Router)?,
+                    core::wav(&pcm),
+                    &s.openrouter_model,
+                    &s.language,
+                )?,
+            };
+            if raw.trim().is_empty() {
+                bail!("Речь не распознана.")
+            }
+            let processed = match s.polish {
+                Polish::Off => Ok(raw.clone()),
+                Polish::Rules => {
+                    let ts = match fs::read_to_string(&p.rules) {
+                        Ok(x) => Ok(x),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+                        Err(e) => Err(e),
+                    };
+                    ts.map_err(Into::into)
+                        .and_then(|ts| core::rules(&raw, &ts, &s))
+                }
+                Polish::Gemini => os::read_key(Provider::Google)
+                    .and_then(|k| service::polish(&k, &s.gemini_model, &raw)),
+            };
+            let (text, warn) = match processed {
+                Ok(x) if !x.trim().is_empty() => (x, String::new()),
+                Ok(_) => (
+                    raw,
+                    "Чистка вернула пустой результат; оставлен исходный текст. ".into(),
+                ),
+                Err(e) => (
+                    raw,
+                    format!("Чистка пропущена ({e}); оставлен исходный текст. "),
+                ),
+            };
+            Ok((text, warn))
+        })();
+        if quit.load(Ordering::Acquire) {
+            break;
+        }
+        match r {
+            Ok((text, warn)) => {
+                let inserted = os::type_text(t, &text);
+                let mut st = state.lock().unwrap();
+                st.last = text;
+                st.last_meta = format!("{:?} • запись {seconds:.1} с", s.backend);
+                st.note = format!(
+                    "{warn}{}",
+                    match inserted {
+                        Ok(()) => "Текст введён.".into(),
+                        Err(e) => e.to_string(),
+                    }
+                );
+                log(&p.log, "transcription_ready");
+            }
+            Err(e) => {
+                note(&state, &ctx, format!("Диктовка: {e:#}"));
+                log(&p.log, "transcription_error");
+            }
+        }
+        state.lock().unwrap().phase = "Готова".into();
+        tray.tip("Nata • готова");
+        busy.store(false, Ordering::Release);
+        ctx.request_repaint();
+    }
+}
