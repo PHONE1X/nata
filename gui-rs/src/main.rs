@@ -531,7 +531,7 @@ fn main() -> glib::ExitCode {
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
             app.connect_activate(move |app| preview_window(app, path.clone()));
-            return app.run();
+            return app.run_with_args::<&str>(&[]);
         }
         Some(_) => {
             eprintln!("Неизвестный аргумент. Используйте --help.");
