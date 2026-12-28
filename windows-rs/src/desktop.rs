@@ -826,7 +826,16 @@ fn work(
     while !quit.load(Ordering::Acquire) {
         let ev = rx.recv_timeout(Duration::from_millis(100));
         let pressed = match ev {
-            Ok((t, at)) if at.elapsed() < Duration::from_secs(1) => Some(t),
+            // Do not discard a real STOP just because the provider was slow.
+            // A stale event from before this session may never stop the next one.
+            Ok((t, at))
+                if rec.as_ref().map_or_else(
+                    || at.elapsed() < Duration::from_secs(1),
+                    |(_, start, _, _, _)| at >= *start,
+                ) =>
+            {
+                Some(t)
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             _ => None,
         };
@@ -836,8 +845,6 @@ fn work(
                     continue;
                 }
                 let s = ac.read().unwrap().clone();
-                let captured_input = (s.streaming && s.backend == Backend::TinyAsr)
-                    .then(|| crate::live_input::LiveInput::new(target));
                 let root = p.log.parent().unwrap();
                 let job = match queue::begin(root, &s) {
                     Ok(j) => j,
@@ -855,7 +862,8 @@ fn work(
                         state.lock().unwrap().phase = "Идёт запись".into();
                         state.lock().unwrap().stream_text.clear();
                         if s.streaming && s.backend == Backend::TinyAsr {
-                            live = captured_input;
+                            // Audio is already on disk while querying accessibility providers.
+                            live = Some(crate::live_input::LiveInput::new(target));
                             desired = None;
                             pending_diff = false;
                             last_warning.clear();
@@ -942,10 +950,6 @@ fn work(
         state.lock().unwrap().stream_text.clear();
         let audio = r.finish();
         let mut current_input = live.take();
-        let clear = current_input.as_mut().map_or(Ok(()), |i| i.clear());
-        if let Err(e) = &clear {
-            note(&state, &ctx, format!("Черновик: {e}"));
-        }
         let r = (|| -> Result<(String, String)> {
             let path = audio?.select()?;
             let (text, warn) = process_job(&p, &job, &path, &ac)?;
@@ -956,10 +960,10 @@ fn work(
         }
         match r {
             Ok((text, warn)) => {
-                let inserted = clear.and_then(|()| match &mut current_input {
+                let inserted = match &mut current_input {
                     Some(input) => input.finish(&text),
                     None => os::type_text(t, &text),
-                });
+                };
                 let retained = job.dir.join("result.txt");
                 let cleanup = if inserted.is_ok() {
                     job.remove()

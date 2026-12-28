@@ -1797,6 +1797,7 @@ dependencies = [
  "tempfile",
  "tinyasr",
  "tokenizers",
+ "windows",
  "windows-sys 0.59.0",
  "winreg",
  "zeroize",

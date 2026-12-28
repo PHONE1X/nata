@@ -2,7 +2,7 @@
 //! keyboard hooks, clipboard reads, or persisted snapshots of user text.
 use crate::platform::{self as os, Target};
 use anyhow::{Context, Result, bail};
-use nata_windows::live_state::{Change, LiveState, Snapshot};
+use nata_windows::live_state::{Change, LiveState, ProviderId, Snapshot};
 use std::{
     mem::{size_of, zeroed},
     thread,
@@ -15,7 +15,6 @@ use windows_sys::Win32::{
 
 const EM_GETSEL_MESSAGE: u32 = 0x00b0;
 const MAX_FIELD: usize = 40_192;
-const MAX_FINAL: usize = 32_000;
 
 fn send_query(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> Option<usize> {
     let mut result = 0usize;
@@ -27,7 +26,7 @@ fn send_query(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> Option<usize> {
 // Only native Edit/RichEdit classes have the documented cross-process,
 // system-marshalled WM_GETTEXT/EM_GETSEL semantics we require. Chromium,
 // Firefox, terminals, custom UIs are not safe to edit destructively this way.
-fn snapshot(expected: Target) -> Option<Snapshot> {
+fn native_snapshot(expected: Target) -> Option<Snapshot> {
     if os::target() != Some(expected) {
         return None;
     }
@@ -162,16 +161,80 @@ fn send(t: Target, v: &[INPUT]) -> Result<(), (bool, anyhow::Error)> {
     }
     Ok(())
 }
-fn confirm(t: Target, expected: &Snapshot) -> Option<Snapshot> {
+#[derive(Clone, Debug)]
+enum Reader {
+    Native,
+    Automation(ProviderId),
+    FinalOnly(ProviderId),
+}
+
+impl Reader {
+    fn capture(t: Target) -> Option<(Self, Snapshot)> {
+        use nata_windows::live_state::{Capture, choose_capture};
+        if os::target() != Some(t) {
+            return None;
+        }
+        let choice = choose_capture(
+            || native_snapshot(t),
+            || crate::uia::snapshot(t.hwnd()).ok(),
+            || crate::uia::final_snapshot(t.hwnd()).ok(),
+        )?;
+        if os::target() != Some(t) {
+            return None;
+        }
+        match choice {
+            Capture::Native(s) => Some((Self::Native, s)),
+            Capture::Live(a) => Some((
+                Self::Automation(ProviderId::bind(&a.runtime_id, a.process_id)?),
+                Self::as_snapshot(&a),
+            )),
+            Capture::FinalOnly(a) => Some((
+                Self::FinalOnly(ProviderId::bind(&a.runtime_id, a.process_id)?),
+                Self::as_snapshot(&a),
+            )),
+        }
+    }
+
+    fn as_snapshot(a: &crate::uia::Snapshot) -> Snapshot {
+        Snapshot {
+            text: a.text.encode_utf16().collect(),
+            caret: a.before.encode_utf16().count(),
+        }
+    }
+    fn checked_uia(&self, t: Target) -> Option<crate::uia::Snapshot> {
+        let id = match self {
+            Self::Automation(id) | Self::FinalOnly(id) => id,
+            Self::Native => return None,
+        };
+        if os::target() != Some(t) {
+            return None;
+        }
+        let a = if matches!(self, Self::FinalOnly(_)) {
+            crate::uia::final_snapshot(t.hwnd())
+        } else {
+            crate::uia::snapshot(t.hwnd())
+        }
+        .ok()?;
+        (os::target() == Some(t) && id.matches(&a.runtime_id, a.process_id)).then_some(a)
+    }
+    fn read(&self, t: Target) -> Option<Snapshot> {
+        match self {
+            Self::Native => native_snapshot(t),
+            Self::Automation(_) | Self::FinalOnly(_) => {
+                self.checked_uia(t).as_ref().map(Self::as_snapshot)
+            }
+        }
+    }
+}
+
+fn confirm(t: Target, reader: &Reader, expected: &Snapshot) -> Option<Snapshot> {
     let end = Instant::now() + Duration::from_millis(350);
     loop {
         if os::target() != Some(t) {
             return None;
         }
-        if let Some(s) = snapshot(t) {
-            if &s == expected {
-                return Some(s);
-            }
+        if reader.read(t).as_ref() == Some(expected) {
+            return Some(expected.clone());
         }
         if Instant::now() >= end {
             return None;
@@ -182,53 +245,86 @@ fn confirm(t: Target, expected: &Snapshot) -> Option<Snapshot> {
 
 pub struct LiveInput {
     target: Option<Target>,
-    state: Option<LiveState>,
+    bound: Option<(Reader, LiveState)>,
 }
 impl LiveInput {
-    pub fn new(expected: Option<Target>) -> Self {
-        Self {
-            target: expected,
-            state: expected.and_then(snapshot).and_then(LiveState::new),
-        }
+    pub fn new(target: Option<Target>) -> Self {
+        let bound = target
+            .and_then(Reader::capture)
+            .and_then(|(r, s)| LiveState::new(s).map(|state| (r, state)));
+        Self { target, bound }
     }
     pub fn has_preview(&self) -> bool {
-        self.state.as_ref().is_some_and(LiveState::has_preview)
+        self.bound.as_ref().is_some_and(|(_, s)| s.has_preview())
     }
-    fn apply(t: Target, state: &mut LiveState, plan: Change) -> Result<()> {
-        // Snapshot immediately before injection, not merely when computing diff.
-        if snapshot(t).as_ref() != Some(&state.expected()) {
-            bail!("Поле или курсор изменились; обновление приостановлено")
-        }
+    fn apply(t: Target, reader: &Reader, state: &mut LiveState, plan: Change) -> Result<()> {
         if modifiers_held() {
-            bail!("Модификатор удерживается; обновление приостановлено")
+            bail!("Модификатор удерживается")
         }
-        let v = inputs(plan.backspaces, &plan.append);
-        if let Err((partial, e)) = send(t, &v) {
-            if partial {
+        let expected = state.expected();
+        let selection = matches!(reader, Reader::Automation(_)) && plan.backspaces > 0;
+        if selection {
+            if !nata_windows::live_state::owns_suffix(
+                &expected,
+                state.draft_units(),
+                plan.backspaces,
+            ) {
+                bail!("Диапазон вне собственного черновика")
+            }
+            let a = reader
+                .checked_uia(t)
+                .context("Исходный элемент UI Automation недоступен")?;
+            if Reader::as_snapshot(&a) != expected {
+                bail!("Текст или каретка изменились")
+            }
+            // Select only the owned suffix, never send a run of blind Backspaces
+            // to a rich web editor (indentation/IME have editor-specific semantics).
+            if let Err(e) = crate::uia::select_suffix(t.hwnd(), &a, plan.backspaces) {
                 state.fail();
+                bail!("Нельзя подтвердить выделение хвоста; дальнейший ввод отключён: {e}")
+            }
+        } else if reader.read(t).as_ref() != Some(&expected) {
+            bail!("Исходное поле или курсор изменились; обновление приостановлено")
+        }
+        let v = if selection && plan.append.is_empty() {
+            vec![input(VK_DELETE, 0, 0), input(VK_DELETE, 0, KEYEVENTF_KEYUP)]
+        } else {
+            inputs(if selection { 0 } else { plan.backspaces }, &plan.append)
+        };
+        if let Err((partial, e)) = send(t, &v) {
+            if partial || selection {
+                state.fail()
             }
             return Err(e);
         }
-        match confirm(t, &plan.next) {
-            Some(s) => state.confirm(plan, &s).map_err(anyhow::Error::msg),
-            None => {
-                state.fail();
-                bail!("Промежуточный ввод не подтверждён; автоматическая замена отключена")
-            }
+        if let Some(s) = confirm(t, reader, &plan.next) {
+            state.confirm(plan, &s).map_err(anyhow::Error::msg)
+        } else {
+            state.fail();
+            bail!("Доставка не подтверждена; автоматический повтор запрещён")
         }
     }
     pub fn update(&mut self, text: &str) -> Result<()> {
         let t = self.target.context("Исходное окно недоступно")?;
-        let state = self
-            .state
-            .as_mut()
-            .context("Контрол не поддерживает проверяемую замену: доступен предпросмотр в Nata")?;
+        let (reader, state) = self.bound.as_mut().context(
+            "Поле не предоставило проверяемый текст и каретку; доступен предпросмотр в Nata",
+        )?;
+        if matches!(reader, Reader::FinalOnly(_)) {
+            bail!(
+                "Провайдер подтвердил только позицию для финала: черновик в Nata, итог будет введён при неизменной цели"
+            )
+        }
+        if state.uncertain() {
+            bail!("Доставка не подтверждена. Итог будет сохранён отдельно")
+        }
         if modifiers_held() {
             bail!("Стриминг ожидает отпускания модификаторов")
         }
-        let actual = snapshot(t).context("Исходное поле не на переднем плане или недоступно")?;
+        let actual = reader
+            .read(t)
+            .context("Изменилась цель, выделение или провайдер недоступен")?;
         if let Some(plan) = state.plan(&actual, text).map_err(anyhow::Error::msg)? {
-            Self::apply(t, state, plan)?;
+            Self::apply(t, reader, state, plan)?
         }
         Ok(())
     }
@@ -241,52 +337,19 @@ impl LiveInput {
         self.update("")
     }
     pub fn finish(&mut self, text: &str) -> Result<()> {
-        // Never automatically duplicate provisional text after uncertain delivery
-        // or loss of the original caret. If no live edit attempted, preserve old
-        // ordinary final-input path even for unsupported native/custom controls.
-        let Some(state) = self.state.as_ref() else {
-            return os::type_text(self.target, text);
-        };
         let t = self.target.context("Исходное окно недоступно")?;
-        if !state.touched() {
-            if snapshot(t).as_ref() != Some(&state.expected()) {
-                bail!("Исходное поле или курсор изменились; итог сохранён без автоматической вставки");
-            }
-            return os::type_text(self.target, text);
-        }
-        if state.has_preview() {
-            bail!("Промежуточный текст не удалён; итог сохранён без автоматической вставки")
-        }
         wait_modifiers(t)?;
-        let base = state.expected();
-        if snapshot(t).as_ref() != Some(&base) {
-            bail!("Курсор или текст изменился; итог сохранён без автоматической вставки")
-        }
-        let utf: Vec<u16> = text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-            .encode_utf16()
-            .collect();
-        if utf.len() > MAX_FINAL || base.text.len() + utf.len() > MAX_FIELD {
-            bail!("Длинный итог сохранён для ручной вставки")
-        }
-        let v = inputs(0, &utf);
-        if v.is_empty() {
-            return Ok(());
-        }
-        if snapshot(t).as_ref() != Some(&base) {
-            bail!("Поле изменилось перед вставкой")
-        }
-        send(t, &v).map_err(|(_, e)| e)?;
-        let mut next = base;
-        next.text
-            .splice(next.caret..next.caret, utf.iter().copied());
-        next.caret += utf.len();
-        if confirm(t, &next).is_none() {
-            bail!(
-                "Окончательный ввод не подтверждён; итог сохранён, повтор автоматически не выполняется"
-            )
+        let (reader, state) = self.bound.as_mut().context(
+            "Редактор не подтвердил исходное поле/каретку. Итог оставлен для ручной вставки",
+        )?;
+        let actual = reader
+            .read(t)
+            .context("Исходное поле недоступно. Итог сохранён отдельно")?;
+        if let Some(plan) = state
+            .final_plan(&actual, text)
+            .map_err(anyhow::Error::msg)?
+        {
+            Self::apply(t, reader, state, plan)?
         }
         Ok(())
     }

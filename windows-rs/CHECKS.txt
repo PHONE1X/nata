@@ -1,37 +1,12 @@
-Nata · независимая копия, результаты проверок
-test cli::tests::arguments ... ok
-test core::tests::gain ... ok
-test core::tests::keys ... ok
-test core::tests::samples ... ok
-test core::tests::file_roundtrip ... ok
-test disk_audio::tests::choose_and_preserve ... ok
-test learn::tests::failure_keeps_pending_and_disabled_is_noop ... ok
-test engine::tests::stream_words_joins_and_marks ... ok
-test pipeline::tests::explicit_whisper_missing_executable ... ok
-test learn::tests::evidence ... ok
-test pipeline::tests::silent_input_does_not_call_stt ... ok
-test engine::tests::refuses_bad_download ... ok
-test pipeline::tests::no_external_fallback_without_opt_in ... ok
-test punct::tests::first_subtoken_only_and_shape_validation ... ok
-test punct::tests::install_download_smoke ... ignored
-test punct::tests::hash_failure_leaves_original ... ok
-test punct::tests::real_model_smoke ... ignored
-test punct::tests::preserves_words_and_protected_tokens ... ok
-test core::tests::polish ... ok
-test learn::tests::learns_once_and_switches ... ok
-test queue::tests::never_delete_unknown_files ... ok
-test disk_audio::tests::exact_chunks_and_recovery ... ok
-test server::tests::multipart ... ok
-test server::tests::rejects_browser_and_limits ... ok
-test queue::tests::recovery_queue_and_completion ... ok
-test disk_audio::tests::resampling_phase ... ok
-test service::tests::real_mock_multipart ... ok
-test disk_audio::tests::one_hour_sparse_dual_track ... ok
-test pipeline::tests::whisper_two_chunks_real_ffmpeg_and_spaced_executable ... ok
-test result: ok. 27 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.52s
-Windows x64 MSVC — check
-    Finished `release` profile [optimized] target(s) in 1.02s
-Windows x64 GNU — link
-    Finished `release` profile [optimized] target(s) in 12.60s
-EXE: PE32+ executable for MS Windows 5.02 (GUI), x86-64 (stripped to external PDB), 9 sections
-EXE не включён в архив исходников
+Nata Windows final UI Automation — independent cloud checkout
+Windows base: d446ed4463d86ef307074b1db1b3ee18bab3249d ; Linux reference: 3dd72a2276b154fa4bc734166c40c6088686c9ee
+Rust stable 1.101.0; GNU x64 GCC/MinGW cross linker 14.2
+cargo test --release --locked --offline --lib (Linux): 42 passed, 0 failed, 2 ignored.
+Ignored: opt-in real RUPunct models (not re-run this iteration).
+cargo check --release --locked --target x86_64-pc-windows-msvc: PASS; NOT a linked or executed MSVC binary.
+cargo build --release --locked --target x86_64-pc-windows-gnu: PASS; linked PE32+ / GUI x64, 28,814,763 bytes.
+PE SHA256 (binary excluded from source ZIP): 9308bc7976bfc47a0a8ed736bb1be46e3102c0f09ab7fda67eade42f99b6ed30.
+Linux-built headless CLI: --help / --version PASS; --retry-failed correctly Windows-only.
+Upstream TinyASR vendor warning: unused field code0. Vendor was not modified.
+No physical Windows, editor, focus, SendInput, UIA provider, UIPI, WASAPI, microphone, system tray or real cloud secrets tested.
+No release binary, DLL, model, transcript, log or actual credentials included.

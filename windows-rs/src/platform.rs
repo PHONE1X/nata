@@ -163,6 +163,9 @@ pub struct Target {
     pid: u32,
 }
 impl Target {
+    pub(crate) fn hwnd(self) -> isize {
+        self.win
+    }
     pub(crate) fn matches_focus(self, win: HWND, focus: HWND, pid: u32) -> bool {
         self.win == win as isize && self.focus == focus as isize && self.pid == pid
     }

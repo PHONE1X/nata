@@ -42,6 +42,88 @@ pub fn safe_preview(text: &str) -> Option<String> {
     Some(clean)
 }
 
+/// Capture once in priority order, never upgrade/rebind providers mid-recording.
+pub enum Capture<N, A> {
+    Native(N),
+    Live(A),
+    FinalOnly(A),
+}
+pub fn choose_capture<N, A>(
+    native: impl FnOnce() -> Option<N>,
+    live: impl FnOnce() -> Option<A>,
+    final_only: impl FnOnce() -> Option<A>,
+) -> Option<Capture<N, A>> {
+    native()
+        .map(Capture::Native)
+        .or_else(|| live().map(Capture::Live))
+        .or_else(|| final_only().map(Capture::FinalOnly))
+}
+#[cfg(test)]
+mod strategy_tests {
+    use super::*;
+    #[test]
+    fn provider_tiers_are_lazy_and_fail_closed() {
+        assert!(matches!(
+            choose_capture(|| Some(1), || panic!(), || None::<i32>),
+            Some(Capture::Native(1))
+        ));
+        assert!(matches!(
+            choose_capture(|| None::<i32>, || Some(2), || panic!()),
+            Some(Capture::Live(2))
+        ));
+        assert!(matches!(
+            choose_capture(|| None::<i32>, || None, || Some(3)),
+            Some(Capture::FinalOnly(3))
+        ));
+        assert!(choose_capture(|| None::<i32>, || None::<i32>, || None).is_none());
+    }
+}
+
+/// A virtual field within one browser HWND is not identified by the HWND.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderId {
+    runtime: Vec<i32>,
+    process: i32,
+}
+impl ProviderId {
+    pub fn bind(runtime: &[i32], process: i32) -> Option<Self> {
+        (process > 0 && !runtime.is_empty() && runtime.len() <= 128).then(|| Self {
+            runtime: runtime.to_vec(),
+            process,
+        })
+    }
+    pub fn matches(&self, runtime: &[i32], process: i32) -> bool {
+        self.process == process && self.runtime == runtime
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    #[test]
+    fn rejects_missing_or_implausible_id() {
+        assert!(ProviderId::bind(&[], 3).is_none());
+        assert!(ProviderId::bind(&[1], 0).is_none());
+        assert!(ProviderId::bind(&vec![1; 129], 3).is_none());
+    }
+    #[test]
+    fn same_hwnd_does_not_authorize_another_field_or_process() {
+        let a = ProviderId::bind(&[3, 8, 42], 123).unwrap();
+        assert!(a.matches(&[3, 8, 42], 123));
+        assert!(!a.matches(&[3, 8, 43], 123));
+        assert!(!a.matches(&[3, 8, 42], 124));
+    }
+}
+
+/// UTF-16 ranges for a provider-selected suffix must be a strict subset
+/// of the currently owned draft, never of the baseline immediately before it.
+pub fn owns_suffix(expected: &Snapshot, draft_units: usize, count: usize) -> bool {
+    expected.caret <= expected.text.len()
+        && draft_units <= expected.caret
+        && count > 0
+        && count <= draft_units
+}
+
 impl LiveState {
     pub fn new(baseline: Snapshot) -> Option<Self> {
         if baseline.caret > baseline.text.len() || baseline.text.len() > 32_000 {
@@ -119,6 +201,54 @@ impl LiveState {
         }))
     }
 
+    /// Reconcile the final only with the verified draft; never erase it first.
+    /// The floor and minimum of one character intentionally match Linux 3dd72a2.
+    pub fn final_plan(
+        &self,
+        actual: &Snapshot,
+        text: &str,
+    ) -> Result<Option<Change>, &'static str> {
+        if self.uncertain || *actual != self.expected() {
+            return Err("Поле или каретка изменились; итог сохранён отдельно");
+        }
+        let clean: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let same = self
+            .rendered
+            .chars()
+            .zip(clean.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old = self.rendered.chars().count();
+        if old > 0 && same < (old * 55 / 100).max(1) {
+            return Err(
+                "Итог сильно отличается. Черновик оставлен, полный итог доступен для копирования",
+            );
+        }
+        if clean == self.rendered {
+            return Ok(None);
+        }
+        // Every provisional character is a single, noncombining UTF-16 unit.
+        // Final-only text may contain any Unicode: it will never be backspaced.
+        if self.baseline.text.len() + clean.encode_utf16().count() > 40_192
+            || clean.encode_utf16().count() > 32_000
+        {
+            return Err("Длинный итог сохранён для ручной вставки");
+        }
+        Ok(Some(Change {
+            backspaces: old - same,
+            append: clean
+                .chars()
+                .skip(same)
+                .collect::<String>()
+                .encode_utf16()
+                .collect(),
+            next: self.with_rendered(&clean),
+            rendered: clean,
+        }))
+    }
     pub fn confirm(&mut self, change: Change, actual: &Snapshot) -> Result<(), &'static str> {
         self.touched = true;
         if *actual != change.next {
@@ -132,6 +262,9 @@ impl LiveState {
     pub fn fail(&mut self) {
         self.touched = true;
         self.uncertain = true;
+    }
+    pub fn draft_units(&self) -> usize {
+        self.rendered.encode_utf16().count()
     }
     pub fn touched(&self) -> bool {
         self.touched
@@ -198,5 +331,62 @@ mod tests {
         }
         assert!(safe_preview("Ёжик — 10 ₽").is_some());
         assert!(LiveState::new(s("😀", 1)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod final_tests {
+    use super::*;
+    fn draft(text: &str) -> LiveState {
+        let b = Snapshot {
+            text: vec![],
+            caret: 0,
+        };
+        let mut s = LiveState::new(b.clone()).unwrap();
+        let p = s.plan(&b, text).unwrap().unwrap();
+        let n = p.next.clone();
+        s.confirm(p, &n).unwrap();
+        s
+    }
+    #[test]
+    fn final_keeps_divergent_draft() {
+        let s = draft("abcdefghij");
+        assert!(s.final_plan(&s.expected(), "abcdXYZ").is_err());
+        assert_eq!(s.expected().caret, 10);
+        let p = s.final_plan(&s.expected(), "abcdeXYZ").unwrap().unwrap();
+        assert_eq!(p.backspaces, 5);
+    }
+    #[test]
+    fn final_confirms_same_and_preserves_unicode_suffix() {
+        let s = draft("тест");
+        assert!(s.final_plan(&s.expected(), "тест").unwrap().is_none());
+        let p = s.final_plan(&s.expected(), "тест 👍").unwrap().unwrap();
+        assert_eq!(p.backspaces, 0);
+        assert_eq!(String::from_utf16(&p.append).unwrap(), " 👍");
+    }
+    #[test]
+    fn partial_or_moved_caret_refuses_even_unchanged_final() {
+        let mut s = draft("привет");
+        let mut x = s.expected();
+        x.caret -= 1;
+        assert!(s.final_plan(&x, "привет").is_err());
+        s.fail();
+        assert!(s.final_plan(&s.expected(), "привет").is_err());
+    }
+}
+
+#[cfg(test)]
+mod suffix_tests {
+    use super::*;
+    #[test]
+    fn suffix_cannot_consume_preexisting_prefix() {
+        let s = Snapshot {
+            text: "доЧернПосле".encode_utf16().collect(),
+            caret: 6,
+        };
+        assert!(owns_suffix(&s, 4, 4));
+        assert!(!owns_suffix(&s, 4, 5));
+        assert!(!owns_suffix(&s, 4, 0));
+        assert!(!owns_suffix(&s, 7, 5));
     }
 }

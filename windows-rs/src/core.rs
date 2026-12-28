@@ -345,6 +345,48 @@ mod tests {
         assert!(Settings::load(&p).is_err());
     }
     #[test]
+    fn legacy_config_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        // Pre-streaming/widget v1 profile: omitted optional fields must keep
+        // their local, opt-in defaults, without altering the existing file.
+        let legacy = br#"{"schema":1,"backend":"TinyAsr","polish":"Off","device":"legacy-mic","hotkey":"Ctrl+Shift+F8"}"#;
+        fs::write(&p, legacy).unwrap();
+        let s = Settings::load(&p).unwrap();
+        assert_eq!(s.device, "legacy-mic");
+        assert_eq!(s.hotkey, "Ctrl+Shift+F8");
+        assert!(!s.streaming && !s.widget_enabled && !s.widget_pinned);
+        assert!(!s.learn.enabled && !s.learn.auto_switch && !s.whisper_fallback);
+        assert_eq!(s.backend, Backend::TinyAsr);
+        assert_eq!(fs::read(&p).unwrap(), legacy);
+        s.save(&p).unwrap();
+        assert_eq!(Settings::load(&p).unwrap(), s);
+    }
+    #[test]
+    fn reject_unknown_schema_and_secrets_without_overwrite() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        for invalid in [
+            br#"{"schema":2}"#.as_slice(),
+            br#"{"schema":1,"openrouter_api_key":"fake-test-value"}"#.as_slice(),
+            br#"{"schema":1,"widget_enabled":"false"}"#.as_slice(),
+        ] {
+            fs::write(&p, invalid).unwrap();
+            assert!(Settings::load(&p).is_err());
+            assert_eq!(fs::read(&p).unwrap(), invalid);
+        }
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        for key in [
+            "openrouter_api_key",
+            "gemini_api_key",
+            "api_key",
+            "token",
+            "password",
+        ] {
+            assert!(json.get(key).is_none());
+        }
+    }
+    #[test]
     fn keys() {
         assert_eq!(parse_hotkey("Ctrl+Alt+u").unwrap(), (3, 85));
         for s in ["Alt", "A", "Ctrl+Ctrl+U", "Ctrl+U+X", "Alt+!", "Win+F25"] {

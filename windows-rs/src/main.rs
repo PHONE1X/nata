@@ -4,6 +4,8 @@ mod desktop;
 #[cfg(windows)]
 mod live_input;
 #[cfg(windows)]
+mod uia;
+#[cfg(windows)]
 mod platform;
 #[cfg(windows)]
 mod recorder;
@@ -151,6 +153,7 @@ fn main() {
             eprintln!("Графическое приложение доступно только на Windows.");
             std::process::exit(1);
         }
+        #[cfg(windows)]
         return;
     }
     #[cfg(windows)]
