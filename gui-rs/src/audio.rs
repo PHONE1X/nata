@@ -134,6 +134,13 @@ pub fn build() -> gtk::Box {
             ui::note(&q, &format!("{key}: поддержка установленным ядром не обнаружена. Можно подготовить конфигурацию, но её действие не гарантируется."));
         }
     }
+    let stream_group = ui::group(&page, "Живой предпросмотр текста (стриминг)");
+    let streaming0 = config::get("STREAMING", "off");
+    let streaming = gtk::CheckButton::with_label("Показывать текст в реальном времени во время записи (TinyASR streaming)");
+    streaming.set_active(streaming0.eq_ignore_ascii_case("on") || streaming0 == "1");
+    stream_group.append(&streaming);
+    ui::note(&stream_group, "ОТДЕЛЬНАЯ ОПЦИЯ. При включении во время каждой записи запускается потоковая сессия TinyASR и отдельное окно предпросмотра; текст обновляется по мере речи. НАГРУЗКА НА CPU ЗАМЕТНО ВЫРАСТАЕТ: модель считается постоянно, пока идёт запись (даже если вы молчите). На стопе итоговый текст всё равно распознаётся обычным способом и вставляется в окно. При выключении стриминг не запускается, поведение как раньше.");
+
     let controls = ui::group(&page, "Сохранение");
     let save = ui::action(&controls, "Сохранить аудио");
     let status = ui::output(&controls);
@@ -144,6 +151,7 @@ pub fn build() -> gtk::Box {
         ("STT_QUIET_MEAN".into(), mean0),
         ("STT_QUIET_TARGET".into(), target0),
         ("STT_QUIET_MAX_GAIN".into(), gain0),
+        ("STREAMING".into(), streaming0),
     ];
     let baseline = Arc::new(Mutex::new(baseline));
     save.connect_clicked(move |btn| {
@@ -154,6 +162,7 @@ pub fn build() -> gtk::Box {
             mean.text(),
             target.text(),
             gain.text(),
+            if streaming.is_active() { "on".into() } else { "off".into() },
         ];
         let before = match baseline.lock() {
             Ok(b) => b.clone(),

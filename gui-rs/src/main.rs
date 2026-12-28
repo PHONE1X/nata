@@ -437,19 +437,101 @@ fn window(app: &adw::Application) {
     win.set_content(Some(&outer));
     win.present();
 }
+fn preview_window(app: &adw::Application, path: String) {
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+    let win = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Nata · живой текст")
+        .default_width(760)
+        .default_height(220)
+        .build();
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    outer.set_margin_top(14);
+    outer.set_margin_bottom(14);
+    outer.set_margin_start(16);
+    outer.set_margin_end(16);
+    let head = gtk::Label::builder()
+        .label("● Живой текст · TinyASR streaming (повышенная нагрузка на CPU)")
+        .xalign(0.)
+        .wrap(true)
+        .build();
+    head.add_css_class("heading");
+    outer.append(&head);
+    let text = gtk::Label::builder()
+        .label("Слушаю…")
+        .xalign(0.)
+        .yalign(0.)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .selectable(true)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    outer.append(&text);
+    win.set_content(Some(&outer));
+    win.present();
+    let weak = win.downgrade();
+    let text_lbl = text.clone();
+    let mut closing = false;
+    let win_close = win.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+        let Some(_w) = weak.upgrade() else { return glib::ControlFlow::Break };
+        let data = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut it = data.splitn(2, '\n');
+        let status = it.next().unwrap_or("").trim();
+        let body = it.next().unwrap_or("").trim();
+        match status {
+            "recording" => {
+                let shown = if body.chars().count() > 1300 {
+                    format!("…{}", body.chars().rev().take(1300).collect::<String>().chars().rev().collect::<String>())
+                } else { body.to_owned() };
+                text_lbl.set_text(if shown.is_empty() { "Слушаю…" } else { &shown });
+            }
+            "done" => {
+                text_lbl.set_text(if body.is_empty() { "Готово" } else { body });
+                if !closing {
+                    closing = true;
+                    let w = win_close.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || { w.close(); });
+                }
+            }
+            "error" => {
+                text_lbl.set_text(if body.is_empty() { "Ошибка стриминга" } else { body });
+                if !closing {
+                    closing = true;
+                    let w = win_close.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(3500), move || { w.close(); });
+                }
+            }
+            "cancelled" => { win_close.close(); return glib::ControlFlow::Break; }
+            _ => {}
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
 fn main() -> glib::ExitCode {
-    match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(|a| a.to_str())
-    {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
         Some("--version") => {
             println!("whisper-dictate-gui {}", env!("CARGO_PKG_VERSION"));
             return glib::ExitCode::SUCCESS;
         }
         Some("--help" | "-h") => {
-            println!("whisper-dictate-gui [--help|--version]\nБез аргументов: открыть настройки Nata. Эти два флага не запускают GTK, микрофон или сервисы.");
+            println!("whisper-dictate-gui [--help|--version]\nБез аргументов: открыть настройки Nata. Эти два флага не запускают GTK, микрофон или сервисы.\n--preview FILE: окно живого предпросмотра (запускает Nata при STREAMING=on).");
             return glib::ExitCode::SUCCESS;
+        }
+        Some("--preview") => {
+            let Some(path) = args.get(2).cloned() else {
+                eprintln!("--preview требует путь к state-файлу");
+                return glib::ExitCode::FAILURE;
+            };
+            let app = adw::Application::builder()
+                .application_id("io.github.phone1x.Nata.preview")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.connect_activate(move |app| preview_window(app, path.clone()));
+            return app.run();
         }
         Some(_) => {
             eprintln!("Неизвестный аргумент. Используйте --help.");
@@ -464,6 +546,7 @@ fn main() -> glib::ExitCode {
     app.connect_activate(window);
     app.run()
 }
+
 #[cfg(test)]
 mod tests {
     #[test]

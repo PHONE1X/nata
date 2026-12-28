@@ -285,6 +285,9 @@ end
 set -g CLOUD_RETRY_BUDGET (wd_conf CLOUD_RETRY_BUDGET 8)
 # Адрес распознавания; менять только для тестов (заглушка на localhost).
 set -g CLOUD_URL (wd_conf CLOUD_URL https://openrouter.ai/api/v1/audio/transcriptions)
+# 28.12.2026: живой предпросмотр текста во время записи (TinyASR streaming).
+# Включается отдельно; повышает нагрузку на CPU (сессия считает постоянно).
+set -g STREAMING (wd_conf STREAMING off)
 # Потолок ожидания ответа облака: минимум секунд и добавка за секунду записи.
 # Для медленных бэкендов (пакетный Speechmatics) поднимать в dictate.conf.
 set -g CLOUD_MIN_TIMEOUT (wd_conf CLOUD_MIN_TIMEOUT 5)
@@ -2072,6 +2075,7 @@ function dictate_cancel_recording
     set -l seq (cat $LOCKDIR/seq 2>/dev/null)
     set -l wav (cat $LOCKDIR/wav 2>/dev/null)
     set -l raw_wav (cat $LOCKDIR/raw_wav 2>/dev/null)
+    dictate_stream_stop cancel
     dictate_kill_lock
     sleep 0.2
     test -n "$wav"; and rm -f $wav
@@ -2131,6 +2135,46 @@ end
 
 # ──────────────────────────── старт / стоп ─────────────────────────────────
 
+# ─────────────────────── живой предпросмотр (стриминг) ─────────────────────
+
+function dictate_stream_cleanup
+    for pf in stream.pid preview.pid
+        set -l p (cat $DICT_DIR/$pf 2>/dev/null)
+        if string match -qr '^[1-9][0-9]*$' -- "$p"; and test -r /proc/$p/cmdline
+            set -l cmd (string join ' ' -- (string split0 < /proc/$p/cmdline 2>/dev/null))
+            if string match -q '*tinyasr_stream.py*' -- "$cmd"; or string match -q '*--preview*' -- "$cmd"
+                kill $p 2>/dev/null
+            end
+        end
+        rm -f $DICT_DIR/$pf
+    end
+    rm -f $DICT_DIR/stream.stop
+end
+
+function dictate_stream_start --argument-names wav seq
+    test "$STREAMING" = on; or return 0
+    command -q python3; or return 0
+    set -l script $WD_LIBDIR/tinyasr_stream.py
+    test -f $script; or return 0
+    dictate_stream_cleanup
+    set -l state $DICT_DIR/stream.txt
+    printf 'recording\nСлушаю…\n' > $state
+    setsid python3 $script --wav $wav --state $state --stop $DICT_DIR/stream.stop >/dev/null 2>&1 &
+    echo $last_pid > $DICT_DIR/stream.pid
+    if command -q whisper-dictate-gui; and test -n "$WAYLAND_DISPLAY$DISPLAY"
+        setsid whisper-dictate-gui --preview $state >/dev/null 2>&1 &
+        echo $last_pid > $DICT_DIR/preview.pid
+    end
+end
+
+function dictate_stream_stop --argument-names mode
+    test -f $DICT_DIR/stream.pid; or return 0
+    test -n "$mode"; or set mode done
+    printf '%s\n' $mode > $DICT_DIR/stream.stop
+end
+
+# ──────────────────────────── старт / стоп ─────────────────────────────────
+
 function dictate_start
     set -l seq (dictate_next_seq)
     set -l wav $DICT_DIR/rec-$seq.wav
@@ -2178,6 +2222,7 @@ function dictate_start
         echo $last_pid > $LOCKDIR/pw_raw.pid
     end
 
+    dictate_stream_start $wav $seq
     dictate_log "START $seq: primary=$rec_target raw=$raw_target target=$addr [$class] \"$title\""
     dictate_sync_state
 end
@@ -2196,6 +2241,7 @@ function dictate_stop
     # dictate_kill_lock ждёт выхода pw-record (см. dictate_kill_pid), так что
     # заголовок WAV к этому моменту уже дописан — фиксированная пауза не нужна.
     dictate_kill_lock
+    dictate_stream_stop done
 
     # Какую дорожку распознавать: основную (через EasyEffects — их шумодав и
     # эквалайзер) или сырой микрофон. Меняем только если основная молчит

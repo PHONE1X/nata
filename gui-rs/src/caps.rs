@@ -26,6 +26,7 @@ const FIELDS: &[&str] = &[
     "WHISPER_FILTER",
     "RECORD_TARGET",
     "RECORD_FALLBACK_TARGET",
+    "STREAMING",
 ];
 fn read_code(p: &Path) -> Option<String> {
     let m = fs::metadata(p).ok()?;

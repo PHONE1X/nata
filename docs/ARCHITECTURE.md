@@ -31,6 +31,10 @@
    - `small` — RUPunct Small (`lib/polish-rupunct.py`, ONNX INT8 BERT-small в `~/.local/share/whisper-dictate/rupunct`, venv onnxruntime+tokenizers): только пунктуация/регистр, ~0.25 с, без сети, слова не удаляет;
    - `on` — запрос в Gemini (`POLISH_URL`, `POLISH_MODEL`, ключ из `POLISH_API_KEY` / `POLISH_KEY_FILE` / secrets / keyring). При сбое, пустом/оборванном ответе, подмене чисел или слишком сильном изменении длины вставляется исходный текст.
    - После успешной чистки Gemini при `POLISH_LEARN=on` пара сохраняется и в фоне проверяется, не пора ли собрать правила.
+### Живой предпросмотр (`STREAMING=on`)
+
+При старте записи Nata запускает `lib/tinyasr_stream.py`: он читает растущий WAV, кормит PCM в потоковую сессию `tinyasr::Session` (partial-события) и обновляет `~/.cache/dictate/stream.txt`. Отдельное окно `whisper-dictate-gui --preview stream.txt` показывает промежуточный текст. На стопе Nata пишет `stream.stop`, стример завершает сессию, окно закрывается; итоговое распознавание и вставка идут обычным путём. Опция выключена по умолчанию: во время записи потоковая сессия постоянно нагружает CPU.
+
 5. **Вставка.** Текст в `wl-copy`, фокус возвращается в исходное окно (Hyprland), вставка `ydotool ctrl+v` (или `wtype`). При сбое запись остаётся в `~/.cache/dictate/failed` для `--retry-failed`.
 
 ## Аудиотракт и диагностика
