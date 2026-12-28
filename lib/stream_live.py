@@ -30,6 +30,26 @@ def log(msg):
         pass
 
 
+def atomic_write(path, text):
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 _NB = (0x2FF + 7) // 8
 _EVIOCGKEY = (2 << 30) | (_NB << 16) | (0x45 << 8) | 0x18
 _KEY_A = 30
@@ -126,9 +146,6 @@ class Typer:
         new_text = new_text.replace("\r", " ").replace("\n", " ").strip()
         if self.uncertain:
             return False
-        if self.shown and not self.focused():
-            self.uncertain = True
-            return False
         if new_text == self.shown:
             self.action = "same"
             return True
@@ -217,16 +234,57 @@ def read_state(path):
         return "missing", ""
 
 
+def write_result(path, text):
+    atomic_write(path, text)
+
+
+def run_apply_final(a):
+    """Один раз применить итог к известному черновику в целевом окне.
+
+    Используется, когда во время записи фокус ушёл из целевого окна и
+    финальный текст был отложен до возвращения пользователя (или таймаута).
+    Черновик известен точно (stream.shown), поэтому меняем только хвост или
+    заменяем черновик итогом; повторно текст не вставляется.
+    """
+    typer = Typer(a.target, a.dry)
+    typer.shown = read_text(a.shown_file) if a.shown_file else ""
+    final = read_text(a.apply_final)
+    deadline = time.monotonic() + 2.0
+    ok = False
+    while True:
+        ok = typer.replace(final, guard=False)
+        if ok or typer.uncertain or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    if ok:
+        atomic_write(a.shown_file, typer.shown)
+        result = "applied"
+    elif typer.uncertain:
+        result = "uncertain"
+    else:
+        result = "postponed"
+    write_result(a.result, result)
+    return 0 if ok else 2
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--state", required=True)
+    ap.add_argument("--state")
     ap.add_argument("--target", default="")
-    ap.add_argument("--clear", required=True)
-    ap.add_argument("--final", required=True)
+    ap.add_argument("--clear")
+    ap.add_argument("--final")
     ap.add_argument("--result", required=True)
+    ap.add_argument("--shown-file", default="")
+    ap.add_argument("--apply-final", default="")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
+    if a.apply_final:
+        return run_apply_final(a)
+    if not a.state or not a.clear or not a.final:
+        ap.error("--state, --clear and --final are required")
     typer = Typer(a.target, a.dry)
+    if a.shown_file:
+        typer.shown = read_text(a.shown_file)
     last_update = 0.0
     try:
         while True:
@@ -246,15 +304,18 @@ def main():
                     if ok or typer.uncertain or time.monotonic() >= deadline:
                         break
                     time.sleep(0.05)
-                result = ("kept" if typer.action == "kept" else "applied") if ok else (
-                    "uncleared" if typer.shown or typer.uncertain else "untouched"
-                )
-                try:
-                    with open(a.result + ".tmp", "w", encoding="utf-8") as f:
-                        f.write(result)
-                    os.replace(a.result + ".tmp", a.result)
-                except OSError:
-                    pass
+                if ok:
+                    result = "kept" if typer.action == "kept" else "applied"
+                elif typer.uncertain:
+                    result = "uncertain"
+                elif typer.shown:
+                    # Фокус не вернулся, но черновик точно остался в целевом
+                    # окне. Nata отложит итог до возвращения в это окно.
+                    result = "deferred"
+                else:
+                    result = "untouched"
+                atomic_write(a.shown_file, typer.shown)
+                write_result(a.result, result)
                 try:
                     os.unlink(a.final)
                 except OSError:
@@ -267,25 +328,20 @@ def main():
                 while not ok and not typer.uncertain and time.monotonic() < deadline:
                     time.sleep(0.05)
                     ok = typer.clear()
-                try:
-                    with open(a.result + ".tmp", "w", encoding="utf-8") as f:
-                        f.write("cleared" if ok else "uncleared")
-                    os.replace(a.result + ".tmp", a.result)
-                except OSError:
-                    pass
+                atomic_write(a.shown_file, typer.shown)
+                write_result(a.result, "cleared" if ok else "uncleared")
                 try:
                     os.unlink(a.clear)
                 except OSError:
                     pass
                 return 0 if ok else 2
             st, body = read_state(a.state)
-            if typer.shown and not typer.focused():
-                typer.uncertain = True
             if st == "recording":
                 now = time.monotonic()
                 if now - last_update >= 0.12:
                     text = body if body and body != "Слушаю…" else ""
                     if typer.replace(text):
+                        atomic_write(a.shown_file, typer.shown)
                         last_update = now
                     elif not typer.focused():
                         last_update = now

@@ -1315,8 +1315,14 @@ function dictate_run_pending_watcher
 
             if test "$deliver" = true
                 set -l text (echo $spec | jq -r '.text // empty' 2>/dev/null)
-                dictate_insert_text "$text" "$addr"
-                if test $status -eq 2
+                set -l draft (echo $spec | jq -r '.stream_draft // empty' 2>/dev/null)
+                if test -n "$draft"
+                    dictate_insert_stream_final "$addr" "$draft" "$text"
+                else
+                    dictate_insert_text "$text" "$addr"
+                end
+                set -l ins_status $status
+                if test $ins_status -eq 2
                     # Вставку отложили — файл НЕ удаляем, попробуем на
                     # следующем круге (через 0.5с), когда клавиши отпустят.
                     dictate_log "pending $f: insert postponed — will retry"
@@ -2048,12 +2054,15 @@ function dictate_process_job --argument-names job
         notify-send "Диктовка: итог сохранён" "Предыдущий стрим не завершён: $DICT_DIR/stream-final-$seq.txt"
     end
     set -l stream_applied $DICTATE_STREAM_APPLIED
+    set -l stream_deferred "$DICTATE_STREAM_DEFERRED"
     set -l cur (wd_wm_active_address)
     set -l defer true
     set -l defer_reason "target not focused (cur=$cur)"
     if test "$stream_applied" = 1
         set defer false
         dictate_log "JOB $seq done (final text updated in place via streaming)"
+    else if test -n "$stream_deferred"
+        set defer_reason "stream final deferred (target not focused)"
     else if test -z "$addr"; or test "$cur" = "$addr"
         dictate_insert_text "$text" "$addr"
         if test $status -eq 2
@@ -2068,8 +2077,9 @@ function dictate_process_job --argument-names job
     end
     if test "$defer" = true
         jq -n -c --arg addr "$addr" --arg title "$title" --arg cls "$class" \
-            --arg text "$text" --argjson qa (date +%s) \
-            '{addr: $addr, title: $title, cls: $cls, text: $text, queued_at: $qa}' \
+            --arg text "$text" --argjson qa (date +%s) --arg draft "$stream_deferred" \
+            '{addr: $addr, title: $title, cls: $cls, text: $text, queued_at: $qa}
+             + (if $draft == "" then {} else {stream_draft: $draft} end)' \
             > $PENDING_DIR/$seq.json.tmp 2>/dev/null
         mv $PENDING_DIR/$seq.json.tmp $PENDING_DIR/$seq.json 2>/dev/null
         dictate_log "JOB $seq: $defer_reason — deferred to \"$title\", waiting for natural refocus"
@@ -2173,7 +2183,7 @@ function dictate_stream_cleanup --argument-names seq
         end
         rm -f $dir/$pf
     end
-    rm -f $dir/stream.stop $dir/stream.clear $dir/stream.cleared $dir/stream.txt $dir/stream.final $dir/stream.final.tmp $dir/stream.result $dir/stream.result.tmp
+    rm -f $dir/stream.stop $dir/stream.clear $dir/stream.cleared $dir/stream.txt $dir/stream.shown $dir/stream.final $dir/stream.final.tmp $dir/stream.result $dir/stream.result.tmp
     rm -f $DICT_DIR/stream.owner/seq
     rmdir $DICT_DIR/stream.owner 2>/dev/null
     rmdir $dir/cleanup $dir 2>/dev/null
@@ -2227,7 +2237,7 @@ function dictate_stream_start --argument-names wav seq target
         rmdir $DICT_DIR/stream.owner 2>/dev/null
         return 0
     end
-    rm -f $dir/stream.result $dir/stream.final $dir/stream.clear
+    rm -f $dir/stream.result $dir/stream.final $dir/stream.clear $dir/stream.shown
     set -l state $dir/stream.txt
     printf 'recording\nСлушаю…\n' > $state
     setsid python3 $script --wav $wav --state $state --stop $dir/stream.stop >/dev/null 2>&1 &
@@ -2237,6 +2247,7 @@ function dictate_stream_start --argument-names wav seq target
     if test -f $live
         setsid python3 $live --state $state --target "$target" \
             --clear $dir/stream.clear --final $dir/stream.final \
+            --shown-file $dir/stream.shown \
             --result $dir/stream.result >/dev/null 2>&1 &
         echo $last_pid > $dir/live.pid
     end
@@ -2260,6 +2271,7 @@ end
 function dictate_stream_finish --argument-names seq text
     set -l dir $DICT_DIR/stream-$seq
     set -g DICTATE_STREAM_APPLIED 0
+    set -g DICTATE_STREAM_DEFERRED ""
     if test -f $DICT_DIR/stream-review-$seq
         printf '%s' "$text" > $DICT_DIR/stream-final-$seq.txt
         set -g DICTATE_STREAM_APPLIED 1
@@ -2285,6 +2297,22 @@ function dictate_stream_finish --argument-names seq text
             printf '%s' "$text" > $DICT_DIR/stream-final-$seq.txt
             dictate_log "STREAM $seq: final differs; saved separately"
         end
+    else if test "$r" = deferred
+        # Целевое окно не в фокусе: живой черновик точно остался в нём.
+        # Не теряем итог и не вставляем его в чужое окно — worker отложит
+        # замену черновика до возвращения пользователя в это окно.
+        set -l shown ""
+        test -f $dir/stream.shown; and set shown (cat $dir/stream.shown 2>/dev/null)
+        if test -n "$shown"
+            set -g DICTATE_STREAM_DEFERRED "$shown"
+            dictate_log "STREAM $seq: target not focused — final deferred until refocus"
+        else
+            # Нет подтверждённого черновика, но live-помощник сообщил, что
+            # что-то осталось: безопаснее сохранить итог, чем дублировать.
+            set -g DICTATE_STREAM_APPLIED 1
+            printf '%s' "$text" > $DICT_DIR/stream-final-$seq.txt
+            notify-send "Диктовка: итог сохранён" "Черновик не подтверждён: $DICT_DIR/stream-final-$seq.txt"
+        end
     else if test "$r" != untouched
         # Невозможно доказать, что черновик не был (частично) вставлен:
         # сохраняем итог, не повторяем автоматическую вставку.
@@ -2297,6 +2325,74 @@ function dictate_stream_finish --argument-names seq text
     else
         dictate_log "STREAM $seq: no terminal result; live owner retained"
     end
+end
+
+# Применить отложенный стриминговый итог к известному черновику в целевом
+# окне. Вызывается pending-watcher'ом при возврате фокуса (или по таймауту).
+# Возвращает 0 — применено (или окно закрыто), 2 — повторить позже
+# (фокус/модификаторы), 1 — не применено, итог сохранён вручную.
+function dictate_insert_stream_final --argument-names target_addr draft text
+    if test -n "$DICTATE_DRY_RUN"
+        dictate_log "DRY_RUN: would apply stream final into $target_addr: $text"
+        return 0
+    end
+    if test -n "$target_addr"; and not dictate_window_exists "$target_addr"
+        wl-copy -- "$text" 2>/dev/null
+        printf '%s' "$text" > $DICT_DIR/stream-final-manual.txt 2>/dev/null
+        dictate_log "stream final: target window $target_addr is gone — saved to clipboard/file"
+        notify-send "Диктовка" "Окно-получатель закрыто. Итог скопирован в буфер (Ctrl+V)"
+        return 1
+    end
+    set -l live $WD_LIBDIR/stream_live.py
+    test -f $live; or set live $HOME/.local/share/whisper-dictate/stream_live.py
+    if not test -f $live
+        wl-copy -- "$text" 2>/dev/null
+        printf '%s' "$text" > $DICT_DIR/stream-final-manual.txt 2>/dev/null
+        notify-send "Диктовка" "Итог скопирован в буфер (Ctrl+V) — помощник стриминга не найден"
+        return 1
+    end
+    set -l restore ""
+    if test -n "$target_addr"
+        set -l cur (wd_wm_active_address)
+        if test -n "$cur"; and test "$cur" != "$target_addr"
+            if test -f $LOCKDIR/pw.pid; and kill -0 (cat $LOCKDIR/pw.pid 2>/dev/null) 2>/dev/null
+                set restore $cur
+            end
+            wd_wm_focus $target_addr >/dev/null 2>&1
+            for i in (seq 1 10)
+                if test (wd_wm_active_address) = "$target_addr"
+                    break
+                end
+                sleep 0.05
+            end
+            sleep 0.07
+        end
+    end
+    set -l tmp $PENDING_DIR/.stream-apply-$fish_pid
+    mkdir -p $tmp
+    printf '%s' "$draft" > $tmp/shown
+    printf '%s' "$text" > $tmp/final
+    python3 $live --target "$target_addr" --shown-file $tmp/shown \
+        --apply-final $tmp/final --result $tmp/result >/dev/null 2>&1
+    set -l r ""
+    test -f $tmp/result; and set r (cat $tmp/result 2>/dev/null | string trim)
+    rm -rf $tmp
+    if test -n "$restore"
+        sleep 0.25
+        wd_wm_focus $restore >/dev/null 2>&1
+    end
+    if test "$r" = applied
+        dictate_log "STREAM: deferred final applied in $target_addr"
+        return 0
+    else if test "$r" = postponed
+        dictate_log "STREAM: deferred final postponed (focus/modifiers)"
+        return 2
+    end
+    wl-copy -- "$text" 2>/dev/null
+    printf '%s' "$text" > $DICT_DIR/stream-final-manual.txt 2>/dev/null
+    dictate_log "STREAM: deferred final not applied (result=$r) — saved to file/clipboard"
+    notify-send "Диктовка: итог сохранён" "Автовставка не удалась: $DICT_DIR/stream-final-manual.txt (буфер обмена)"
+    return 1
 end
 
 # ──────────────────────────── старт / стоп ─────────────────────────────────

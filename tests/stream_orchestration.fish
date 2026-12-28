@@ -86,4 +86,22 @@ check "unclear cancelled draft remembered on retry" test -f $DICT_DIR/stream-rev
 dictate_stream_finish 000005 "retried final"
 check "retry cannot duplicate unclear draft" test "$DICTATE_STREAM_APPLIED" = 1
 check "retry final still accessible" test "$(cat $DICT_DIR/stream-final-000005.txt)" = "retried final"
-echo "stream orchestration: 18/18"
+setup_stream 000006
+printf 'черновик' >$DICT_DIR/stream-000006/stream.shown
+printf deferred >$DICT_DIR/stream-000006/stream.result
+dictate_stream_finish 000006 "финальный итог"
+check "deferred does not paste directly" test "$DICTATE_STREAM_APPLIED" = 0
+check "deferred preserves known draft" test "$DICTATE_STREAM_DEFERRED" = "черновик"
+check "deferred releases owner" not test -d $DICT_DIR/stream.owner
+check "deferred did not save fallback" not test -f $DICT_DIR/stream-final-000006.txt
+setup_stream 000007
+printf deferred >$DICT_DIR/stream-000007/stream.result
+dictate_stream_finish 000007 "без черновика"
+check "deferred without proof suppresses paste" test "$DICTATE_STREAM_APPLIED" = 1
+check "deferred without proof saves final" test "$(cat $DICT_DIR/stream-final-000007.txt)" = "без черновика"
+setup_stream 000008
+printf uncertain >$DICT_DIR/stream-000008/stream.result
+dictate_stream_finish 000008 "частичный итог"
+check "uncertain suppresses paste" test "$DICTATE_STREAM_APPLIED" = 1
+check "uncertain saves final" test "$(cat $DICT_DIR/stream-final-000008.txt)" = "частичный итог"
+echo "stream orchestration: 26/26"
