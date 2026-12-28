@@ -23,7 +23,7 @@
 - **Быстрый локальный STT — TinyASR (рекомендуется).** Модель ~35 МБ, 6 потоков CPU, ~20–70× реального времени на обычной диктовке. Ставится одной кнопкой из GUI или командой, без ключей и без сети после скачивания.
 - **GigaAM v3 (опционально).** Если локальный сервер GigaAM уже поднят на `127.0.0.1:19001`, Nata умеет ходить и в него — качество на разговорной речи выше, скорость ниже.
 - **Любой OpenAI-совместимый `/v1/audio/transcriptions`.** `CLOUD_URL` в конфиге можно направить на свой сервер.
-- **Облачный fallback.** OpenRouter `openai/gpt-4o-mini-transcribe` (или другая модель) — если локального сервера нет.
+- **Облачный вариант (явный выбор).** OpenRouter `openai/gpt-4o-mini-transcribe` (или другая модель) — если нужен внешний STT. Сбой loopback сам по себе не переключает запись в интернет.
 - **Чистка расшифровки:**
   - `POLISH=on` — Gemini 3.1 Flash Lite (облако, ссылка на ключ прямо в GUI);
   - `POLISH=rules` — локальные правила: без сети и LLM, ~0.02 с (филлеры, повторы, пробелы, регистр + свои замены в TSV);
@@ -95,20 +95,28 @@ whisper-dictate-setup tinyasr uninstall    # удалить службу; кат
 ## Как это работает
 
 ```
-SUPER+U (pw-record, 16 кГц моно, сырой USB-микрофон)
-        │
-        ▼
-Nata (whisper-dictate): усиливает тихий голос, режет на куски, шлёт FLAC
-        │
-        ├── TinyASR  :19002  (локально, Rust + INT4 модель, 0.6 с паддинг)
-        ├── GigaAM   :19001  (локально, если установлен отдельно)
-        ├── OpenRouter / whisper.cpp (резерв / облако)
+SUPER+U → PipeWire → WAV 16 кГц, s16, моно
+        ├── основной вход (EasyEffects либо выбранный микрофон)
+        └── резерв, только если настроен другой вход
+                ↓ стоп: выбрать живой файл → очередь → нарезка
+        ├── HTTP (TinyASR / GigaAM / явно выбранное облако):
+        │   тихий кусок → ограниченное усиление; последний → +0,8 с тишины; FLAC
+        └── whisper.cpp: отдельный WHISPER_FILTER → WAV → VAD → whisper-cli
         ▼
 Чистка текста:  Gemini (POLISH=on)  |  локальные правила (POLISH=rules)  |  без чистки (POLISH=off)
         │       при POLISH_LEARN=on пары копятся → Gemini учит правила → автопереход на rules
         ▼
 wl-copy + ydotool Ctrl+V в целевое окно (Hyprland возвращает фокус)
 ```
+
+С сырым FIFINE в `RECORD_TARGET` и `RECORD_FALLBACK_TARGET=auto` обычно пишется
+**один** файл: если первый ALSA-источник и есть этот FIFINE, резерв был бы его копией.
+Для двух независимых путей от одного микрофона выберите **EasyEffects** основным,
+а FIFINE — резервным. Это страховка от отказа обработки, а не второго физического микрофона.
+Если физических входов несколько, задайте резерв точным именем, а не полагайтесь на порядок.
+Пик ниже порога не означает, что тихая речь «удаляется» из каждого куска:
+на стопе оценивается запись целиком, а усиление HTTP считается отдельно на каждом куске.
+Формула, примеры и [как читать лог](docs/ARCHITECTURE.md#аудиотракт-и-диагностика) — в документации.
 
 Подробнее об архитектуре, файлах и потоках данных — в [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -166,8 +174,8 @@ Rust-GUI (`gui-rs`, GTK4 + libadwaita), 7 разделов:
 | `CLOUD_URL` | Адрес `/v1/audio/transcriptions`: `http://127.0.0.1:19002/...` (TinyASR), `:19001` (GigaAM), OpenRouter и др. |
 | `STT` | `openrouter:<модель>`, `local` или облачная метка; для loopback-сервера ключ OpenRouter не нужен |
 | `RECORD_TARGET` / `RECORD_FALLBACK_TARGET` | Источник PipeWire и запасной вход |
-| `WHISPER_FILTER` | ffmpeg-фильтр звука перед STT |
-| `STT_QUIET_MEAN` / `STT_QUIET_TARGET` / `STT_QUIET_MAX_GAIN` | Подъём тихого голоса (по умолчанию −34 → −3 дБ, до +30 дБ) |
+| `WHISPER_FILTER` | FFmpeg-фильтр только для локального whisper.cpp, не для TinyASR/GigaAM/OpenRouter |
+| `STT_QUIET_MEAN` / `STT_QUIET_TARGET` / `STT_QUIET_MAX_GAIN` | Только HTTP: порог RMS −34 дБFS, цель пика −3 дБFS, предел +30 дБ |
 | `CLOUD_CHUNK_SECONDS` | Размер куска для серверного STT (без активной строки — 15 с; можно задать 60) |
 | `POLISH` | `on` (Gemini) / `rules` / `off` |
 | `POLISH_MODEL`, `POLISH_KEY_FILE`, `POLISH_TIMEOUT`, `POLISH_URL` | Параметры Gemini |

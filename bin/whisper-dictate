@@ -394,45 +394,116 @@ function dictate_kill_pid --argument-names pid sig
     kill -9 $pid 2>/dev/null
 end
 
+# Verify both the process and its per-session output file before signalling.
+# Never signal a bare/stale PID (including negative / process-group values).
+function dictate_capture_alive --argument-names pid wav
+    string match -qr '^[1-9][0-9]*$' -- "$pid"; or return 1
+    test -n "$wav"; and test -r "/proc/$pid/cmdline"; or return 1
+    set -l args (string split0 < "/proc/$pid/cmdline" 2>/dev/null)
+    test (count $args) -gt 1; and test "$args[-1]" = "$wav"; or return 1
+    for cmd in $args[1..2]
+        if test (path basename -- "$cmd") = pw-record
+            return 0
+        end
+    end
+    return 1
+end
+
 function dictate_kill_lock
-    if test -f $LOCKDIR/pw.pid
-        dictate_kill_pid (cat $LOCKDIR/pw.pid) INT
+    set -l pids (cat $LOCKDIR/pw.pid 2>/dev/null)
+    set -l rawpid (cat $LOCKDIR/pw_raw.pid 2>/dev/null)
+    set -l wav (cat $LOCKDIR/wav 2>/dev/null)
+    set -l raw (cat $LOCKDIR/raw_wav 2>/dev/null)
+    set -l pid "$pids[1]"
+    # Signal both first: don't record two extra seconds on raw.
+    for pass in INT WAIT KILL
+        if test "$pass" = WAIT
+            for i in (seq 100)
+                if not dictate_capture_alive "$pid" "$wav"; and not dictate_capture_alive "$rawpid" "$raw"
+                    break
+                end
+                sleep 0.02
+            end
+        else
+            dictate_capture_alive "$pid" "$wav"; and kill -$pass "$pid" 2>/dev/null
+            dictate_capture_alive "$rawpid" "$raw"; and kill -$pass "$rawpid" 2>/dev/null
+        end
     end
-    if test -f $LOCKDIR/pw_raw.pid
-        dictate_kill_pid (cat $LOCKDIR/pw_raw.pid) INT
-    end
-    # Снятие каталога-локи заодно гасит watcher раскладки: он проверяет
-    # наличие каталога на каждой итерации и выходит сам.
     rm -rf $LOCKDIR
 end
 
-# Пик записи в дБ (max_volume из ffmpeg). Нужен, чтобы отличить ЦИФРОВУЮ
+# Пик PCM-записи в дБFS. Нужен, чтобы отличить ЦИФРОВУЮ
 # тишину (все нули = -91 дБ) от «просто тихо»: живой микрофон в тихой комнате
 # даёт -60…-45 дБ. На этой машине так «залипает» виртуальный вход EasyEffects
 # (DeepFilterNet не успевает по CPU) — whisper получает мёртвый файл и отвечает
 # «Ничего не распознано», будто виноват он.
 function dictate_peak_db --argument-names file
-    test -s "$file"; or return 1
-    ffmpeg -hide_banner -nostdin -i "$file" -af volumedetect -f null - 2>&1 \
-        | string match -rg 'max_volume:\s*(-?[0-9.]+) dB' | tail -1
+    python3 $WD_LIBDIR/dictate-levels.py "$file"
 end
 
-# Настоящий вход микрофона для резервной дорожки. auto — первый ALSA-источник
-# из pactl (виртуальные easyeffects_source/monitor сюда не попадают).
+function dictate_sources
+    command -q pactl; or return 1
+    pactl list short sources 2>/dev/null | awk '{print $2}'
+end
+
 function dictate_raw_source
-    set -l v $RECORD_FALLBACK_TARGET
-    if test -n "$v"; and test "$v" != auto
-        printf '%s\n' $v
-        return 0
+    switch "$RECORD_FALLBACK_TARGET"
+        case auto
+            dictate_sources | string match -r '^alsa_input[.].*' | head -1
+        case '' off
+            return 1
+        case '*'
+            printf '%s\n' "$RECORD_FALLBACK_TARGET"
     end
-    test "$v" = auto; or return 1
-    pactl list short sources 2>/dev/null | awk '/\talsa_input\./ {print $2; exit}'
+end
+
+# Return the resolved primary and a DISTINCT fallback if known. If pactl is
+# absent, trust explicit node names (pw-record resolves them); auto stays empty.
+function dictate_tracks --argument-names requested
+    set -l primary "$requested"
+    set -l known (dictate_sources)
+    if test -z "$primary"; or begin; command -q pactl; and not contains -- "$primary" $known; end
+        set primary default
+    end
+    echo "$primary"
+    set -l effective "$primary"
+    if test "$primary" = default; and command -q pactl
+        set effective (pactl get-default-source 2>/dev/null)
+    end
+    set -l raw (dictate_raw_source)
+    if test -n "$raw"; and test "$raw" != "$effective"
+        echo "$raw"
+    end
+end
+
+# Genuine PCM only: an undecodable primary is recoverable if raw is live.
+function dictate_pick_track --argument-names pk raw
+    if test -n "$raw"; and test (math "round($raw * 100)") -gt -8000
+        if test -z "$pk"; or test (math "round($pk * 100)") -le -8000
+            echo raw
+            return
+        end
+    end
+    echo primary
+end
+
+# Only the HTTP path uses this gain. Compare tenths/hundredths, not whole dB.
+function dictate_gain --argument-names mn pk
+    for v in "$mn" "$pk" "$STT_QUIET_MEAN" "$STT_QUIET_TARGET" "$STT_QUIET_MAX_GAIN"
+        string match -qr '^-?[0-9]+([.][0-9]+)?$' -- "$v"; or return 1
+    end
+    test (math "round($mn * 100)") -le (math "round($STT_QUIET_MEAN * 100)"); or return 1
+    test (math "round($pk * 100)") -gt -6500; or return 1
+    set -l g (math -s1 "floor(10 * min($STT_QUIET_TARGET - ($mn + 18), $STT_QUIET_TARGET - $pk, $STT_QUIET_MAX_GAIN)) / 10")
+    test (math "round($g * 10)") -ge 30; or return 1
+    echo "$g"
 end
 
 # Имя резервной дорожки. Расширение обязано быть .wav: pw-record выбирает
 # контейнер по нему, и на «.wav.raw» он писал голый PCM без заголовка —
 # ffmpeg такой файл не читает (проверено 17.11.2026).
 function dictate_raw_wav --argument-names wav
+    test -n "$wav"; or return 1
     printf '%s-raw.wav\n' (string replace -r '\.wav$' '' -- $wav)
 end
 
@@ -505,14 +576,6 @@ function dictate_prompt
     else
         printf '%s' "$DICTATE_PROMPT_DEFAULT"
     end
-end
-
-# Средняя громкость файла в дБ (mean_volume из volumedetect). Вместе с
-# dictate_peak_db нужна, чтобы отличить тихую/дальнюю речь от нормальной.
-function dictate_mean_db --argument-names file
-    test -s "$file"; or return 1
-    ffmpeg -hide_banner -nostdin -i "$file" -af volumedetect -f null - 2>&1 \
-        | string match -rg 'mean_volume:\s*(-?[0-9.]+) dB' | tail -1
 end
 
 function dictate_polish_prompt
@@ -1251,8 +1314,10 @@ function dictate_whisper_once --argument-names wav out
     # сказанные вполголоса, а модель галлюцинирует на слабом сигнале.
     set -l norm $out-norm.wav
     set -l in_wav $wav
-    if ffmpeg -nostdin -v error -y -i $wav -af "$WHISPER_FILTER" -ar 16000 -ac 1 $norm 2>/dev/null
+    if command -q ffmpeg; and timeout -k 2 120 ffmpeg -nostdin -v error -y -i $wav -af "$WHISPER_FILTER" -ar 16000 -ac 1 $norm 2>/dev/null
         set in_wav $norm
+    else
+        dictate_log "  whisper filter unavailable — original WAV"
     end
     env $WHISPER_ENV $WHISPER_BIN $WHISPER_FLAGS -m $MODEL -f $in_wav -l ru -nt -otxt -of $out \
         --prompt (dictate_prompt) \
@@ -1486,31 +1551,20 @@ function dictate_transcribe_cloud --argument-names out seq model key
         # не усиливаем. Усиление ограничено и оценкой пика речи (mean+18), и
         # реальным пиком куска — чтобы клик/пауза не приводили к перекосу.
         set -l af anull
-        set -l mn (dictate_mean_db $c)
-        set -l pk (dictate_peak_db $c)
-        if string match -qr '^-?[0-9]+(\.[0-9]+)?$' -- "$mn"; and string match -qr '^-?[0-9]+(\.[0-9]+)?$' -- "$pk"
-            if test (math "round($mn)") -le (math "round($STT_QUIET_MEAN)"); and test (math "round($pk)") -gt -65
-                set -l est (math -s1 "$mn + 18")
-                set -l g (math -s1 "$STT_QUIET_TARGET - $est")
-                set -l g_pk (math -s1 "$STT_QUIET_TARGET - $pk")
-                if test (math "round($g_pk * 10)") -lt (math "round($g * 10)")
-                    set g $g_pk
-                end
-                if test (math "round($g)") -gt (math "round($STT_QUIET_MAX_GAIN)")
-                    set g $STT_QUIET_MAX_GAIN
-                end
-                if test (math "round($g)") -ge 3
-                    set af "highpass=f=80,volume="$g"dB,alimiter=limit=0.95:level=0:latency=1"
-                    dictate_log "  chunk $i/$n: quiet audio (mean $mn dB, peak $pk dB) — STT boost +$g dB"
-                end
-            end
+        set -l levels (python3 $WD_LIBDIR/dictate-levels.py "$c" --rms)
+        set -l g (dictate_gain "$levels[2]" "$levels[1]")
+        if test -n "$g"
+            set af "highpass=f=80,volume="$g"dB,alimiter=limit=0.95:level=0:latency=1"
         end
         # Хвост тишины у последнего куска: облачные модели любят обрезать
         # последнее слово, если файл кончается сразу за речью.
         set -l filt "$af"
         test $i -eq $n; and set filt "$af,apad=pad_dur=0.8"
-        if ffmpeg -nostdin -v error -y -i $c -af "$filt" -c:a flac $tmp/$i.flac 2>/dev/null
+        if command -q ffmpeg; and timeout -k 2 120 ffmpeg -nostdin -v error -y -i $c -af "$filt" -c:a flac $tmp/$i.flac 2>/dev/null
             set up $tmp/$i.flac
+            test -n "$g"; and dictate_log "  chunk $i/$n: quiet audio (mean $levels[2] dB, peak $levels[1] dB) — STT boost +$g dB"
+        else
+            dictate_log "  chunk $i/$n: FLAC unavailable — original WAV without boost/padding"
         end
         set -a ups $up
         set -a tmos $tmo
@@ -1687,7 +1741,18 @@ function dictate_transcribe --argument-names wav out seq
     if test -n "$stt"; and test $CLOUD_CHUNK_SECONDS -lt $chunk_secs
         set chunk_secs $CLOUD_CHUNK_SECONDS
     end
-    set -l chunks (find $chunk_dir -maxdepth 1 -type f -name 'chunk-*.wav' 2>/dev/null | sort)
+    # Never trust a directory left half-written by a killed splitter. A single
+    # manifest is published by rename only after ALL chunk files are closed.
+    set -l chunks
+    if test -s $chunk_dir/complete
+        set chunks (cat $chunk_dir/complete)
+        for part in $chunks
+            if not test -s "$part"
+                set chunks
+                break
+            end
+        end
+    end
     if test (count $chunks) -eq 0
         set chunks ($SPLIT_SCRIPT $wav $chunk_dir $chunk_secs 2>/dev/null)
     end
@@ -1844,19 +1909,25 @@ function dictate_process_job --argument-names job
     # распознано», будто виноват он. Уровень проверяем ДО распознавания:
     # рабочий микрофон в тихой комнате даёт -60…-45 дБ, все нули — это -91 дБ.
     set -l peak_db (dictate_peak_db $wav)
-    if test -n "$peak_db"; and test (math "round($peak_db)") -le -80
-        # Сначала отличаем «залип EE» от «PipeWire вообще не видит устройств»:
-        # 09.12.2026 после сноса /dev карты пропали, и перезапуск EE не помогал.
-        set -l raw_src (dictate_raw_source)
-        if test -z "$raw_src"
-            dictate_log "JOB $seq: SILENT input (peak $peak_db dB), ALSA-входов нет — restarting wireplumber"
-            notify-send "Диктовка: пропал микрофон" "PipeWire не видит звуковые устройства. Перезапускаю WirePlumber — подожди пару секунд и повтори SUPER+U."
-            systemctl --user restart wireplumber.service >/dev/null 2>&1 &
-            return
+    if test -n "$peak_db"; and test (math "round($peak_db * 100)") -le -8000
+        dictate_log "JOB $seq: SILENT input (peak $peak_db dB); check the selected input/mute"
+        set -l message "Проверь микрофон, mute и выбранный вход PipeWire."
+        # Don't restart shared audio services just because a raw mic is muted,
+        # pactl is missing, or an intentional fallback=off returns no name.
+        if command -q pactl
+            set -l sources (pactl list short sources 2>/dev/null)
+            if test $status -eq 0
+                if test (count $sources) -eq 0
+                    set message "Нет источников PipeWire. Запрошен перезапуск WirePlumber."
+                    systemctl --user restart wireplumber.service >/dev/null 2>&1 &
+                else if test (echo "$spec" | jq -r '.source // "unknown"') = easyeffects_source
+                    set message "Дорожка EasyEffects молчит. Запрошен перезапуск обработки."
+                    systemctl --user restart easyeffects.service >/dev/null 2>&1 &
+                end
+            end
         end
-        dictate_log "JOB $seq: SILENT input (peak $peak_db dB) — audio path dead, restarting easyeffects"
-        notify-send "Диктовка: микрофон молчит" "Аудиотракт не отдаёт звук (обычно залип EasyEffects). Перезапускаю обработку — повтори SUPER+U."
-        systemctl --user restart easyeffects.service >/dev/null 2>&1 &
+        notify-send "Диктовка: тишина" "$message"
+        rm -f -- "$wav"
         return
     end
 
@@ -1971,7 +2042,9 @@ function dictate_cancel_recording
     dictate_kill_lock
     sleep 0.2
     test -n "$wav"; and rm -f $wav
-    test -n "$raw_wav"; or set raw_wav (dictate_raw_wav $wav)
+    if test -z "$raw_wav"; and test -n "$wav"
+        set raw_wav (dictate_raw_wav "$wav")
+    end
     test -n "$raw_wav"; and rm -f $raw_wav
     dictate_log "CANCEL $seq: recording discarded"
     return 0
@@ -2050,11 +2123,12 @@ function dictate_start
 
     # Пишем с виртуального входа EasyEffects (шумодав, компрессор), если он
     # поднят и не отключён RECORD_TARGET=default; иначе — микрофон по умолчанию.
-    set -l rec_target (wd_conf RECORD_TARGET easyeffects_source)
+    set -l tracks (dictate_tracks (wd_conf RECORD_TARGET easyeffects_source))
+    set -l rec_target "$tracks[1]"
+    set -l raw_target "$tracks[2]"
+    echo "$rec_target" > $LOCKDIR/rec_target
     set -l rec_args
-    if test "$rec_target" != default; and pactl list short sources 2>/dev/null | string match -q "*$rec_target*"
-        set rec_args --target $rec_target
-    end
+    test "$rec_target" != default; and set rec_args --target "$rec_target"
     # --quality 10: ресемплинг 48→16 кГц лучшего качества (по умолчанию 4);
     # для дальнего/тихого голоса меньше призвуков на согласных.
     pw-record $rec_args --rate 16000 --channels 1 --format s16 --quality 10 $wav &
@@ -2064,25 +2138,19 @@ function dictate_start
     # копейки (16 кГц моно = 32 КБ/с), зато если EasyEffects отдаст тишину,
     # на стопе возьмём её и диктовка не потеряется. Если RECORD_TARGET=default
     # и источник по умолчанию УЖЕ сырой микрофон, дубль не пишем.
-    set -l raw_target (dictate_raw_source)
-    if test "$rec_target" = default; and test -n "$raw_target"
-        set -l default_src (pactl get-default-source 2>/dev/null | string trim | string collect)
-        if test "$default_src" = "$raw_target"
-            set raw_target ""
-        end
-    end
-    if test -n "$raw_target"; and test "$raw_target" != "$rec_target"
+    if test -n "$raw_target"
         set -l raw_wav (dictate_raw_wav $wav)
         echo $raw_wav > $LOCKDIR/raw_wav
-        pw-record --target $raw_target --rate 16000 --channels 1 --format s16 $raw_wav &
+        pw-record --target $raw_target --rate 16000 --channels 1 --format s16 --quality 10 $raw_wav &
         echo $last_pid > $LOCKDIR/pw_raw.pid
     end
 
-    dictate_log "START $seq: target=$addr [$class] \"$title\""
+    dictate_log "START $seq: primary=$rec_target raw=$raw_target target=$addr [$class] \"$title\""
     dictate_sync_state
 end
 
 function dictate_stop
+    set -l primary_target (cat $LOCKDIR/rec_target 2>/dev/null)
     set -l seq (cat $LOCKDIR/seq 2>/dev/null)
     set -l wav (cat $LOCKDIR/wav 2>/dev/null)
     set -l addr (cat $LOCKDIR/target_addr 2>/dev/null)
@@ -2103,30 +2171,30 @@ function dictate_stop
     if test -f $raw_wav
         set -l pk (dictate_peak_db $wav)
         set -l pk_raw (dictate_peak_db $raw_wav)
-        set -l primary_dead 0
-        set -l raw_alive 0
-        if test -n "$pk"; and test (math "round($pk)") -le -80
-            set primary_dead 1
-        end
-        if test -n "$pk_raw"; and test (math "round($pk_raw)") -gt -80
-            set raw_alive 1
-        end
-        dictate_log "STOP $seq: track peaks primary=$pk dB raw=$pk_raw dB"
-        if test $primary_dead -eq 1; and test $raw_alive -eq 1
-            mv -f $raw_wav $wav
-            dictate_log "STOP $seq: EasyEffects track silent — using raw mic"
+        set -l pick (dictate_pick_track "$pk" "$pk_raw")
+        dictate_log "STOP $seq: track peaks primary=$pk dB raw=$pk_raw dB selected=$pick"
+        if test "$pick" = raw
+            if not mv -f -- "$raw_wav" "$wav"
+                dictate_log "STOP $seq: raw rename failed — queueing raw directly"
+                set wav "$raw_wav"
+            end
         else
-            rm -f $raw_wav
+            rm -f -- "$raw_wav"
         end
     end
 
     # Публикация задания атомарна (mv), чтобы воркер не подхватил
     # недописанный файл.
     jq -n -c --arg wav "$wav" --arg addr "$addr" --arg title "$title" \
-        --arg class "$class" \
-        '{wav: $wav, target_addr: $addr, target_title: $title, target_class: $class}' \
+        --arg class "$class" --arg source "$primary_target" \
+        '{wav: $wav, source: $source, target_addr: $addr, target_title: $title, target_class: $class}' \
         > $QUEUE_DIR/$seq.job.tmp 2>/dev/null
-    mv $QUEUE_DIR/$seq.job.tmp $QUEUE_DIR/$seq.job 2>/dev/null
+    if test $status -ne 0; or not mv -- $QUEUE_DIR/$seq.job.tmp $QUEUE_DIR/$seq.job 2>/dev/null
+        rm -f -- $QUEUE_DIR/$seq.job.tmp
+        dictate_log "STOP $seq: queue write failed; audio kept at $wav"
+        notify-send "Диктовка: ошибка очереди" "Запись сохранена: $wav"
+        return 1
+    end
 
     dictate_log "STOP $seq: queued (target=$addr \"$title\")"
     dictate_sync_state
@@ -2142,7 +2210,8 @@ function dictate_cleanup_legacy
     # в ~/.cache/dictate.lock, а звук — в /tmp/dictate.wav.
     if test -d $LEGACY_LOCKDIR
         if test -f $LEGACY_LOCKDIR/pw.pid
-            dictate_kill_pid (cat $LEGACY_LOCKDIR/pw.pid) INT
+            set -l pid (cat $LEGACY_LOCKDIR/pw.pid)
+            dictate_capture_alive "$pid" /tmp/dictate.wav; and kill -INT "$pid" 2>/dev/null
         end
         rm -rf $LEGACY_LOCKDIR
         rm -f /tmp/dictate.wav /tmp/dictate_out.txt
@@ -2249,11 +2318,13 @@ if mkdir $LOCKDIR 2>/dev/null
     dictate_start
 else
     set -l live false
-    if test -f $LOCKDIR/pw.pid; and kill -0 (cat $LOCKDIR/pw.pid) 2>/dev/null
+    if test -f $LOCKDIR/pw.pid; and dictate_capture_alive (cat $LOCKDIR/pw.pid) (cat $LOCKDIR/wav)
         set live true
     end
 
-    if test "$live" = true
+    # Primary may have exited early; stop and salvage even finalized files.
+    set -l recorded (cat $LOCKDIR/wav 2>/dev/null)
+    if test "$live" = true; or test -s "$recorded"; or begin; test -n "$recorded"; and test -s (dictate_raw_wav "$recorded"); end; or test -s $LOCKDIR/pw_raw.pid
         dictate_stop
     else
         # Лока осталась от убитого процесса — чистим и начинаем заново.

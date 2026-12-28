@@ -19,6 +19,8 @@
 
 import os
 import re
+import wave
+import math
 import subprocess
 import sys
 
@@ -112,6 +114,9 @@ def main():
         return 2
 
     src, outdir, chunk = sys.argv[1], sys.argv[2], float(sys.argv[3])
+    if not math.isfinite(chunk) or chunk <= 0:
+        print(src)
+        return 0
     total = duration_seconds(src)
     os.makedirs(outdir, exist_ok=True)
 
@@ -122,30 +127,33 @@ def main():
         return 0
 
     cuts = cut_points(total, chunk, silence_midpoints(src))
-    bounds = [0.0] + cuts + [total]
 
     written = []
-    for i in range(len(bounds) - 1):
-        dst = os.path.join(outdir, "chunk-%03d.wav" % i)
-        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y",
-               "-i", src, "-ss", "%.3f" % bounds[i]]
-        # У последнего куска конец не задаём: -to с точностью до миллисекунды
-        # умеет отрезать последние отсчёты, а это как раз хвост фразы.
-        if i < len(bounds) - 2:
-            cmd += ["-to", "%.3f" % bounds[i + 1]]
-        cmd += ["-c", "copy", dst]
-        try:
-            if subprocess.run(cmd, capture_output=True, timeout=120).returncode != 0:
-                raise OSError("ffmpeg failed")
-        except (OSError, subprocess.SubprocessError):
-            # Нарезка не удалась — честно отдаём исходник целиком. Один
-            # длинный проход whisper хуже, чем несколько коротких, но
-            # несравнимо лучше, чем потерянная запись.
-            sys.stderr.write("split failed at chunk %d, falling back to whole file\n" % i)
-            print(src)
-            return 0
-        written.append(dst)
-
+    try:
+        # Exact adjacent PCM frame ranges: ffmpeg stream-copy seeks packet
+        # boundaries, which need not coincide with a desired cut.
+        with wave.open(src, "rb") as inp:
+            rate, frames = inp.getframerate(), inp.getnframes()
+            if (rate, inp.getnchannels(), inp.getsampwidth()) != (16000, 1, 2):
+                raise ValueError("unexpected PCM format")
+            ends = sorted({round(t * rate) for t in cuts if 0 < round(t * rate) < frames}) + [frames]
+            for i, end in enumerate(ends):
+                dst = os.path.join(outdir, "chunk-%06d.wav" % i)
+                with wave.open(dst, "wb") as out:
+                    out.setparams(inp.getparams())
+                    while inp.tell() < end:
+                        buf = inp.readframes(min(65536, end - inp.tell()))
+                        if not buf or len(buf) % 2:
+                            raise ValueError("truncated source")
+                        out.writeframesraw(buf)
+                written.append(dst)
+        manifest = os.path.join(outdir, "complete")
+        with open(manifest + ".tmp", "w", encoding="utf-8") as f:
+            f.writelines(path + "\n" for path in written)
+        os.replace(manifest + ".tmp", manifest)
+    except (OSError, EOFError, ValueError, wave.Error):
+        print(src)
+        return 0
     for path in written:
         print(path)
     return 0

@@ -97,7 +97,7 @@ pub fn build() -> gtk::Box {
             f_edit.set_text(&name);
         }
     });
-    ui::note(&devices, "auto — первый реальный ALSA-вход. В no-translate резерв используется при цифровой тишине основной дорожки (пик ≤ −80 дБ), если резервная слышна. Для FIFINE выберите полное имя обнаруженного устройства; при отключённом микрофоне имя можно сохранить вручную.");
+    ui::note(&devices, "auto — первый ALSA-вход; off — без резерва. При совпадении с основным вторая запись не нужна. В no-translate резерв используется при цифровой тишине основной дорожки (пик ≤ −80 дБ), или нечитаемом основном WAV, если резервная слышна. Для FIFINE выберите полное имя обнаруженного устройства; при отключённом микрофоне имя можно сохранить вручную.");
     let search = ui::action(&devices, "Обновить список входов");
     let discovery = ui::output(&devices);
     let (a, b, c) = (p_select.clone(), f_select.clone(), discovery.clone());
@@ -106,12 +106,12 @@ pub fn build() -> gtk::Box {
 
     let signal = ui::group(&page, "Обработка для распознавания");
     let filter0 = config::get("WHISPER_FILTER", FILTER);
-    let filter = ui::entry(&signal, "Фильтр FFmpeg (WHISPER_FILTER)", &filter0);
+    let filter = ui::entry(&signal, "Фильтр whisper.cpp (WHISPER_FILTER)", &filter0);
     ui::note(
         &signal,
-        "Это цепочка обработки для распознавания, а не глобальный профиль EasyEffects.",
+        "Только для whisper.cpp. Не меняет EasyEffects и не накладывается на HTTP-запросы к TinyASR, GigaAM или OpenRouter.",
     );
-    let q = ui::group(&page, "Подъём тихой речи");
+    let q = ui::group(&page, "Подъём тихой речи для HTTP-STT");
     let mean0 = config::get("STT_QUIET_MEAN", "");
     let target0 = config::get("STT_QUIET_TARGET", "");
     let gain0 = config::get("STT_QUIET_MAX_GAIN", "");
