@@ -2038,6 +2038,7 @@ function dictate_process_job --argument-names job
     # вставляем как обычно, никакой разницы для пользователя. Если нет —
     # не дёргаем фокус ради вставки, а откладываем текст до момента, когда
     # пользователь сам туда вернётся (или до таймаута — см. dictate_run_pending_watcher).
+    dictate_stream_wait_cleared
     set -l cur (wd_wm_active_address)
     set -l defer true
     set -l defer_reason "target not focused (cur=$cur)"
@@ -2138,20 +2139,20 @@ end
 # ─────────────────────── живой предпросмотр (стриминг) ─────────────────────
 
 function dictate_stream_cleanup
-    for pf in stream.pid preview.pid
+    for pf in stream.pid live.pid preview.pid
         set -l p (cat $DICT_DIR/$pf 2>/dev/null)
         if string match -qr '^[1-9][0-9]*$' -- "$p"; and test -r /proc/$p/cmdline
             set -l cmd (string join ' ' -- (string split0 < /proc/$p/cmdline 2>/dev/null))
-            if string match -q '*tinyasr_stream.py*' -- "$cmd"; or string match -q '*--preview*' -- "$cmd"
+            if string match -q '*tinyasr_stream.py*' -- "$cmd"; or string match -q '*stream_live.py*' -- "$cmd"
                 kill $p 2>/dev/null
             end
         end
         rm -f $DICT_DIR/$pf
     end
-    rm -f $DICT_DIR/stream.stop
+    rm -f $DICT_DIR/stream.stop $DICT_DIR/stream.clear $DICT_DIR/stream.cleared $DICT_DIR/stream.txt
 end
 
-function dictate_stream_start --argument-names wav seq
+function dictate_stream_start --argument-names wav seq target
     test "$STREAMING" = on; or return 0
     command -q python3; or return 0
     set -l script $WD_LIBDIR/tinyasr_stream.py
@@ -2161,9 +2162,13 @@ function dictate_stream_start --argument-names wav seq
     printf 'recording\nСлушаю…\n' > $state
     setsid python3 $script --wav $wav --state $state --stop $DICT_DIR/stream.stop >/dev/null 2>&1 &
     echo $last_pid > $DICT_DIR/stream.pid
-    if command -q whisper-dictate-gui; and test -n "$WAYLAND_DISPLAY$DISPLAY"
-        setsid whisper-dictate-gui --preview $state >/dev/null 2>&1 &
-        echo $last_pid > $DICT_DIR/preview.pid
+    # 28.12.2026: живой текст печатается прямо в целевом окне (не в отдельном
+    # окне предпросмотра). Если фокус ушёл из целевого окна — обновления ждут.
+    set -l live $WD_LIBDIR/stream_live.py
+    if test -f $live
+        setsid python3 $live --state $state --target "$target" \
+            --clear $DICT_DIR/stream.clear --cleared $DICT_DIR/stream.cleared >/dev/null 2>&1 &
+        echo $last_pid > $DICT_DIR/live.pid
     end
 end
 
@@ -2171,6 +2176,21 @@ function dictate_stream_stop --argument-names mode
     test -f $DICT_DIR/stream.pid; or return 0
     test -n "$mode"; or set mode done
     printf '%s\n' $mode > $DICT_DIR/stream.stop
+    # live-печати: стереть уже набранный промежуточный текст, затем финальная
+    # вставка Nata вставит итог в то же окно.
+    printf '%s\n' $mode > $DICT_DIR/stream.clear
+end
+
+function dictate_stream_wait_cleared
+    test -f $DICT_DIR/live.pid; or return 0
+    for i in (seq 150)
+        test -f $DICT_DIR/stream.cleared; and break
+        sleep 0.02
+    end
+    if test -f $DICT_DIR/stream.cleared; and test (cat $DICT_DIR/stream.cleared 2>/dev/null) = uncleared
+        dictate_log "STREAM: live text not cleared (целевое окно не в фокусе)"
+    end
+    rm -f $DICT_DIR/live.pid $DICT_DIR/stream.clear $DICT_DIR/stream.cleared $DICT_DIR/stream.txt $DICT_DIR/stream.stop
 end
 
 # ──────────────────────────── старт / стоп ─────────────────────────────────
@@ -2222,7 +2242,7 @@ function dictate_start
         echo $last_pid > $LOCKDIR/pw_raw.pid
     end
 
-    dictate_stream_start $wav $seq
+    dictate_stream_start $wav $seq "$addr"
     dictate_log "START $seq: primary=$rec_target raw=$raw_target target=$addr [$class] \"$title\""
     dictate_sync_state
 end

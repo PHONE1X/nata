@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Печатает живой текст стриминга прямо в целевое окно (Linux/Hyprland).
+
+Следит за state-файлом tinyasr_stream.py и обновляет уже набранный в целевом
+окне текст: общий префикс оставляет, хвост стирает Backspace и вставляет
+новый хвост через буфер обмена (wl-copy + ydotool Ctrl+V). Печатает только
+когда активно целевое окно (адрес Hyprland) — в чужое окно не пишет.
+По файлу --clear очищает набранный текст и выходит (маркер --cleared).
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+YD_CTRL_V = ["29:1", "47:1", "47:0", "29:0"]
+YD_BACKSPACE = "14:1"
+YD_BACKSPACE_UP = "14:0"
+
+
+def log(msg):
+    try:
+        with open(os.environ.get("STREAM_LIVE_LOG", "/tmp/nata-stream-live.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+class Typer:
+    def __init__(self, target, dry=False):
+        self.target = target.strip()
+        self.dry = dry
+        self.shown = ""
+
+    def focused(self):
+        if self.dry:
+            return True
+        if not self.target:
+            return True
+        try:
+            out = subprocess.run(
+                ["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2
+            ).stdout
+            return json.loads(out).get("address", "") == self.target
+        except Exception:
+            return False
+
+    def _run(self, args, timeout=3):
+        if self.dry:
+            log("DRY: " + " ".join(args))
+            return True
+        try:
+            r = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    def replace(self, new_text):
+        new_text = new_text.replace("\r", " ").replace("\n", " ").strip()
+        if new_text == self.shown:
+            return True
+        if not self.focused():
+            return False
+        old = self.shown
+        # общий префикс по символам
+        n = min(len(old), len(new_text))
+        p = 0
+        while p < n and old[p] == new_text[p]:
+            p += 1
+        # не оставлять полуслово: удаляем до границы слова, если хвост меняется
+        if p < len(old) and p > 0 and (p < len(new_text)) and not old[p - 1].isspace():
+            # если символ на границе расходится, откатимся к предыдущему пробелу
+            back = old.rfind(" ", 0, p)
+            if back > 0:
+                p = back + 1
+        tail_del = len(old) - p
+        if tail_del > 0:
+            args = ["ydotool", "key", "--key-delay", "2"]
+            for _ in range(tail_del):
+                args.extend([YD_BACKSPACE, YD_BACKSPACE_UP])
+            if not self._run(args, timeout=5):
+                return False
+        add = new_text[p:]
+        if add:
+            if not self._run(["wl-copy", "--", add], timeout=3):
+                return False
+            # дать wl-copy обновить буфер
+            time.sleep(0.03)
+            if not self._run(["ydotool", "key", "--key-delay", "0"] + YD_CTRL_V, timeout=3):
+                return False
+        self.shown = new_text
+        log(f"updated shown={len(self.shown)} (prefix={p}, del={tail_del}, add={len(add)})")
+        return True
+
+    def clear(self):
+        if not self.shown:
+            return True
+        if not self.focused():
+            return False
+        args = ["ydotool", "key", "--key-delay", "2"]
+        for _ in range(len(self.shown)):
+            args.extend([YD_BACKSPACE, YD_BACKSPACE_UP])
+        ok = self._run(args, timeout=6)
+        if ok:
+            log(f"cleared {len(self.shown)} chars")
+            self.shown = ""
+        return ok
+
+
+def read_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = f.read()
+        st, _, body = data.partition("\n")
+        return st.strip(), body.strip()
+    except OSError:
+        return "recording", ""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--state", required=True)
+    ap.add_argument("--target", default="")
+    ap.add_argument("--clear", required=True)
+    ap.add_argument("--cleared", required=True)
+    ap.add_argument("--dry", action="store_true")
+    a = ap.parse_args()
+    typer = Typer(a.target, a.dry)
+    last_update = 0.0
+    try:
+        while True:
+            if os.path.exists(a.clear):
+                # подождать, пока целевое окно снова в фокусе (до 1.5с)
+                deadline = time.time() + 1.5
+                ok = typer.clear()
+                while not ok and time.time() < deadline:
+                    time.sleep(0.05)
+                    ok = typer.clear()
+                try:
+                    with open(a.cleared, "w", encoding="utf-8") as f:
+                        f.write("ok" if ok else "uncleared")
+                except OSError:
+                    pass
+                try:
+                    os.unlink(a.clear)
+                except OSError:
+                    pass
+                return 0 if ok else 2
+            st, body = read_state(a.state)
+            if st == "recording":
+                now = time.time()
+                if now - last_update >= 0.12:
+                    text = body if body and body != "Слушаю…" else ""
+                    if typer.replace(text):
+                        last_update = now
+                    elif not typer.focused():
+                        last_update = now
+            time.sleep(0.06)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
