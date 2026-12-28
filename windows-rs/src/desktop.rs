@@ -120,6 +120,7 @@ struct App {
     history: String,
     jobs: Vec<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
+    edit_widget_sync: bool,
     edit_polish_sync: Polish,
     edit_backend_sync: Backend,
 }
@@ -145,7 +146,24 @@ impl App {
             })),
         );
         let (tx, rx) = mpsc::channel();
-        let tray = Arc::new(os::tray(s.hotkey.clone(), tx)?);
+        let (vs, vc) = (state.clone(), active.clone());
+        let tray = Arc::new(os::tray(s.hotkey.clone(), tx, move || {
+            // Never delay WM_HOTKEY while another thread saves settings.
+            let (enabled, pinned) = {
+                let c = vc.try_read().ok()?;
+                (c.widget_enabled, c.widget_pinned)
+            };
+            if !enabled {
+                return Some((false, false, "", String::new()));
+            }
+            let st = vs.try_lock().ok()?;
+            Some(nata_windows::indicator::snapshot(
+                enabled,
+                pinned,
+                &st.phase,
+                &st.stream_text,
+            ))
+        })?);
         let quit = Arc::new(AtomicBool::new(false));
         let (qt, st, ac, ct, path, tr) = (
             quit.clone(),
@@ -159,6 +177,8 @@ impl App {
         let busy = Arc::new(AtomicBool::new(false));
         let busy_rt = busy.clone();
         let busy_events = busy.clone();
+        let overlay_config = active.clone();
+        let overlay_path = p.config.clone();
         thread::spawn(move || {
             while let Ok(ev) = rx.recv() {
                 match ev {
@@ -170,6 +190,18 @@ impl App {
                         }
                     }
                     TrayEvent::Notice(s) => note(&st, &ct, s),
+                    TrayEvent::ToggleWidget => {
+                        let outcome = {
+                            let mut c = overlay_config.write().unwrap();
+                            let mut next = c.clone();
+                            next.widget_enabled = !next.widget_enabled;
+                            next.save(&overlay_path).map(|()| *c = next)
+                        };
+                        if let Err(e) = outcome {
+                            note(&st, &ct, format!("Виджет: {e}"));
+                        }
+                        ct.request_repaint();
+                    }
                     TrayEvent::Show => {
                         os::show_main_window();
                         ct.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -196,6 +228,7 @@ impl App {
         };
         Ok(Self {
             p,
+            edit_widget_sync: s.widget_enabled,
             edit_polish_sync: s.polish,
             edit_backend_sync: s.backend,
             edit: s,
@@ -479,9 +512,9 @@ impl App {
                     });
                 ui.checkbox(
                     &mut self.edit.streaming,
-                    "Живой предпросмотр текста во время записи (стриминг TinyASR)",
+                    "Вводить промежуточный текст TinyASR в исходное поле",
                 );
-                ui.label("ОТДЕЛЬНАЯ ОПЦИЯ. При включении во время записи работает потоковая сессия TinyASR и текст обновляется в реальном времени в «Обзоре». НАГРУЗКА НА CPU ЗАМЕТНО ВЫРАСТАЕТ: модель считается постоянно, пока идёт запись (даже в тишине). На стопе итоговый текст всё равно распознаётся обычным путём. Работает только с backend TinyASR; при GigaAM/OpenRouter предпросмотра нет.");
+                ui.label("ОТДЕЛЬНАЯ ОПЦИЯ. При включении во время записи работает потоковая сессия TinyASR и черновик обновляется в исходном поддерживаемом поле и в «Обзоре». Не меняйте текст и курсор до завершения. Если проверить поле нельзя, используйте итог в «Обзоре». НАГРУЗКА НА CPU ЗАМЕТНО ВЫРАСТАЕТ: модель считается постоянно, пока идёт запись (даже в тишине). На стопе итоговый текст всё равно распознаётся обычным путём. Работает только с backend TinyASR; при GigaAM/OpenRouter предпросмотра нет.");
                 ui.checkbox(&mut self.edit.boost, "Усиливать тихую запись");
                 ui.add(
                     egui::Slider::new(&mut self.edit.threshold_db, -80.0..=-5.)
@@ -625,7 +658,19 @@ impl App {
                     }
                     self.result(r, "Автозапуск обновлён");
                 }
-                ui.label("Крестик скрывает настройки, микрофон не включается. Левый клик по трею открывает окно, правый предлагает выход.");
+                ui.separator();
+                ui.checkbox(
+                    &mut self.edit.widget_enabled,
+                    "Показывать виджет состояния поверх окон",
+                );
+                ui.add_enabled_ui(self.edit.widget_enabled, |ui| {
+                    ui.checkbox(
+                        &mut self.edit.widget_pinned,
+                        "Оставлять виджет и после диктовки",
+                    );
+                });
+                ui.label("По умолчанию виджет выключен. Без закрепления виден только при записи и распознавании. Текст может попасть в трансляцию экрана. Щелчки проходят сквозь виджет. Сохраните настройки или переключите виджет правым кликом в трее.");
+                ui.label("Крестик скрывает настройки. Левый клик по трею открывает окно.");
             }
             _ => {
                 ui.heading("Проверка");
@@ -676,10 +721,16 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let (saved_backend, saved_polish) = {
+        let (saved_backend, saved_polish, saved_widget) = {
             let a = self.active.read().unwrap();
-            (a.backend, a.polish)
+            (a.backend, a.polish, a.widget_enabled)
         };
+        if saved_widget != self.edit_widget_sync {
+            if self.edit.widget_enabled == self.edit_widget_sync {
+                self.edit.widget_enabled = saved_widget;
+            }
+            self.edit_widget_sync = saved_widget;
+        }
         if saved_backend != self.edit_backend_sync {
             if self.edit.backend == self.edit_backend_sync {
                 self.edit.backend = saved_backend;
@@ -765,6 +816,13 @@ fn work(
     let mut rec: Option<(Recorder, Instant, Option<Target>, Settings, queue::Job)> = None;
 
     let mut stream_tx: Option<std::sync::mpsc::SyncSender<engine::StreamMsg>> = None;
+    let mut live: Option<crate::live_input::LiveInput> = None;
+    // A one-slot mailbox per recording. A late decoder callback can only touch
+    // its retired slot: neither an old hypothesis nor an error may type after STOP.
+    let mut inbox: Option<Arc<Mutex<Option<engine::PreviewEvent>>>> = None;
+    let mut desired: Option<String> = None;
+    let mut last_warning = String::new();
+    let mut pending_diff = false;
     while !quit.load(Ordering::Acquire) {
         let ev = rx.recv_timeout(Duration::from_millis(100));
         let pressed = match ev {
@@ -778,6 +836,8 @@ fn work(
                     continue;
                 }
                 let s = ac.read().unwrap().clone();
+                let captured_input = (s.streaming && s.backend == Backend::TinyAsr)
+                    .then(|| crate::live_input::LiveInput::new(target));
                 let root = p.log.parent().unwrap();
                 let job = match queue::begin(root, &s) {
                     Ok(j) => j,
@@ -795,19 +855,14 @@ fn work(
                         state.lock().unwrap().phase = "Идёт запись".into();
                         state.lock().unwrap().stream_text.clear();
                         if s.streaming && s.backend == Backend::TinyAsr {
-                            let st = state.clone();
-                            let ct = ctx.clone();
-                            let cb = move |txt: &str| {
-                                let mut g = st.lock().unwrap();
-                                if let Some(t) = txt.strip_prefix("done\n") {
-                                    g.stream_text = t.to_owned();
-                                } else if let Some(t) = txt.strip_prefix("error\n") {
-                                    g.stream_text = format!("Ошибка стриминга: {t}");
-                                } else {
-                                    g.stream_text = txt.to_owned();
-                                }
-                                drop(g);
-                                ct.request_repaint();
+                            live = captured_input;
+                            desired = None;
+                            pending_diff = false;
+                            last_warning.clear();
+                            let slot = Arc::new(Mutex::new(None));
+                            inbox = Some(slot.clone());
+                            let cb = move |ev| {
+                                *slot.lock().unwrap() = Some(ev);
                             };
                             match engine::spawn_stream(&p.models, s.language.clone(), s.threads, cb)
                             {
@@ -836,19 +891,63 @@ fn work(
                     let _ = tx.try_send(engine::StreamMsg::Audio(chunk));
                 }
             }
+            let event = inbox.as_ref().and_then(|v| v.lock().unwrap().take());
+            match event {
+                Some(engine::PreviewEvent::Partial(text)) => {
+                    if desired.as_ref() != Some(&text) {
+                        state.lock().unwrap().stream_text = text.clone();
+                        desired = Some(text);
+                        pending_diff = true;
+                        ctx.request_repaint();
+                    }
+                }
+                Some(engine::PreviewEvent::Failed(msg)) => {
+                    desired = None;
+                    note(
+                        &state,
+                        &ctx,
+                        format!("Стриминг: {msg}. Запись продолжается."),
+                    );
+                }
+                _ => {}
+            }
+            if let (true, Some(input), Some(text)) = (pending_diff, &mut live, &desired) {
+                if let Err(e) = input.update(text) {
+                    let msg = e.to_string();
+                    if last_warning != msg {
+                        note(&state, &ctx, &msg);
+                        last_warning = msg;
+                    }
+                } else {
+                    pending_diff = false;
+                    if !last_warning.is_empty() {
+                        last_warning.clear();
+                        note(&state, &ctx, "Живой ввод возобновлён.");
+                    }
+                }
+            }
             continue;
         }
         if let Some(tx) = stream_tx.take() {
             let _ = tx.try_send(engine::StreamMsg::Stop);
         }
+        inbox.take();
+        desired = None;
         busy.store(true, Ordering::Release);
         let (r, start, t, s, job) = rec.take().unwrap();
         let seconds = start.elapsed().as_secs_f32();
         tray.tip("Nata • распознавание");
         state.lock().unwrap().phase = "Распознавание".into();
         ctx.request_repaint();
+        state.lock().unwrap().stream_text.clear();
+        let audio = r.finish();
+        let mut current_input = live.take();
+        let clear = current_input.as_mut().map_or(Ok(()), |i| i.clear());
+        if let Err(e) = &clear {
+            note(&state, &ctx, format!("Черновик: {e}"));
+        }
         let r = (|| -> Result<(String, String)> {
-            let path = r.finish()?.select()?;
+            let path = audio?.select()?;
             let (text, warn) = process_job(&p, &job, &path, &ac)?;
             Ok((text, warn))
         })();
@@ -857,7 +956,10 @@ fn work(
         }
         match r {
             Ok((text, warn)) => {
-                let inserted = os::type_text(t, &text);
+                let inserted = clear.and_then(|()| match &mut current_input {
+                    Some(input) => input.finish(&text),
+                    None => os::type_text(t, &text),
+                });
                 let retained = job.dir.join("result.txt");
                 let cleanup = if inserted.is_ok() {
                     job.remove()
@@ -888,6 +990,11 @@ fn work(
         tray.tip("Nata • готова");
         busy.store(false, Ordering::Release);
         ctx.request_repaint();
+    }
+    // Normal tray shutdown during a recording: never let the decoder type later.
+    drop(stream_tx.take());
+    if let Some(input) = live.as_mut() {
+        let _ = input.clear();
     }
 }
 

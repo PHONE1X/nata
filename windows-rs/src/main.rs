@@ -2,9 +2,13 @@
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod live_input;
+#[cfg(windows)]
 mod platform;
 #[cfg(windows)]
 mod recorder;
+#[cfg(windows)]
+mod widget;
 
 use nata_windows::cli::{self, Mode};
 

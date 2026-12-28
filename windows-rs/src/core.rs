@@ -37,6 +37,8 @@ pub struct Settings {
     pub repeats: bool,
     /// Живой предпросмотр (TinyASR streaming) — отдельная опция, выше CPU.
     pub streaming: bool,
+    pub widget_enabled: bool,
+    pub widget_pinned: bool,
     pub fallback_device: String,
     pub chunk_seconds: u32,
     pub whisper_cli: String,
@@ -65,6 +67,8 @@ impl Default for Settings {
             fillers: true,
             repeats: true,
             streaming: false,
+            widget_enabled: false,
+            widget_pinned: false,
             fallback_device: String::new(),
             chunk_seconds: 30,
             whisper_cli: String::new(),

@@ -162,6 +162,11 @@ pub struct Target {
     focus: isize,
     pid: u32,
 }
+impl Target {
+    pub(crate) fn matches_focus(self, win: HWND, focus: HWND, pid: u32) -> bool {
+        self.win == win as isize && self.focus == focus as isize && self.pid == pid
+    }
+}
 pub fn target() -> Option<Target> {
     unsafe {
         let win = GetForegroundWindow();
@@ -178,15 +183,17 @@ pub fn target() -> Option<Target> {
         if GetGUIThreadInfo(tid, &mut info) == 0 || info.hwndFocus.is_null() {
             return None;
         }
-        // A native EDIT password field is never an auto-input target. Browser widgets
-        // may share one HWND; this does not claim to detect browser password fields.
+        // A native Edit/RichEdit password or read-only field is never an auto-input target.
+        // Browser widgets may share one HWND; this does not detect browser password fields.
         let mut cls = [0u16; 64];
         let n = GetClassNameW(info.hwndFocus, cls.as_mut_ptr(), cls.len() as i32);
-        if n > 0
-            && String::from_utf16_lossy(&cls[..n as usize]).eq_ignore_ascii_case("Edit")
-            && (GetWindowLongPtrW(info.hwndFocus, GWL_STYLE) & 0x20) != 0
-        {
-            return None;
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]).to_ascii_lowercase();
+            if (name == "edit" || name.starts_with("richedit"))
+                && (GetWindowLongPtrW(info.hwndFocus, GWL_STYLE) & (0x20 | 0x800)) != 0
+            {
+                return None;
+            }
         }
         Some(Target {
             win: win as isize,
@@ -248,6 +255,7 @@ pub fn type_text(expected: Option<Target>, text: &str) -> Result<()> {
 pub enum TrayEvent {
     Toggle(Option<Target>, Instant),
     Show,
+    ToggleWidget,
     Quit,
     Notice(String),
 }
@@ -301,11 +309,17 @@ unsafe fn bind(w: HWND, id: i32, key: &str) -> Result<()> {
     }
     Ok(())
 }
-pub fn tray(key: String, events: Sender<TrayEvent>) -> Result<Tray> {
+// Render on the tray message-pump thread, independent of the hidden eframe viewport.
+pub type OverlaySnapshot = (bool, bool, &'static str, String);
+pub fn tray(
+    key: String,
+    events: Sender<TrayEvent>,
+    overlay: impl Fn() -> Option<OverlaySnapshot> + Send + 'static,
+) -> Result<Tray> {
     let (tx, rx) = mpsc::channel();
     let (started, ack) = mpsc::channel();
     thread::spawn(move || {
-        let r = unsafe { pump(key, rx, &events, &started) };
+        let r = unsafe { pump(key, rx, &events, &started, overlay) };
         if let Err(e) = r {
             let msg = format!("Трей: {e:#}");
             let _ = started.send(Err(msg.clone()));
@@ -321,6 +335,7 @@ unsafe fn pump(
     rx: Receiver<Command>,
     events: &Sender<TrayEvent>,
     started: &Sender<Result<(), String>>,
+    overlay: impl Fn() -> Option<OverlaySnapshot>,
 ) -> Result<()> {
     unsafe {
         let cname = wide("NataNotificationHost");
@@ -365,7 +380,33 @@ unsafe fn pump(
             }
         };
         let _ = started.send(Ok(()));
+        let mut indicator: Option<crate::widget::Widget> = None;
+        let mut indicator_failed = false;
+        let mut widget_enabled = false;
+        let mut previous: Option<OverlaySnapshot> = None;
         'main: loop {
+            if let Some(snap) = overlay() {
+                widget_enabled = snap.0;
+                if !snap.0 {
+                    indicator.take();
+                    indicator_failed = false;
+                } else if snap.1 && indicator.is_none() && !indicator_failed {
+                    match crate::widget::Widget::new() {
+                        Ok(w) => indicator = Some(w),
+                        Err(e) => {
+                            indicator_failed = true;
+                            let _ =
+                                events.send(TrayEvent::Notice(format!("Виджет недоступен: {e}")));
+                        }
+                    }
+                }
+                if previous.as_ref() != Some(&snap) {
+                    if let Some(w) = indicator.as_mut() {
+                        w.update(snap.1, snap.2, &snap.3);
+                    }
+                    previous = Some(snap);
+                }
+            }
             loop {
                 match rx.try_recv() {
                     Ok(Command::Exit) | Err(mpsc::TryRecvError::Disconnected) => break 'main,
@@ -409,6 +450,12 @@ unsafe fn pump(
                             let menu = CreatePopupMenu();
                             if !menu.is_null() {
                                 AppendMenuW(menu, MF_STRING, 1, wide("Настройки Nata").as_ptr());
+                                AppendMenuW(
+                                    menu,
+                                    MF_STRING | if widget_enabled { MF_CHECKED } else { 0 },
+                                    3,
+                                    wide("Показывать виджет").as_ptr(),
+                                );
                                 AppendMenuW(menu, MF_STRING, 2, wide("Выход").as_ptr());
                                 let mut p: POINT = zeroed();
                                 GetCursorPos(&mut p);
@@ -425,6 +472,9 @@ unsafe fn pump(
                                 DestroyMenu(menu);
                                 if opt == 1 {
                                     let _ = events.send(TrayEvent::Show);
+                                }
+                                if opt == 3 {
+                                    let _ = events.send(TrayEvent::ToggleWidget);
                                 }
                                 if opt == 2 {
                                     let _ = events.send(TrayEvent::Quit);

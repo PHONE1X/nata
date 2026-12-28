@@ -155,13 +155,20 @@ fn apply_stream(
     text.trim().to_owned()
 }
 
+#[derive(Debug)]
+pub enum PreviewEvent {
+    Partial(String),
+    End,
+    Failed(String),
+}
+
 /// Запускает потоковый TinyASR (Session) в отдельном потоке. Callback получает
-/// текущий текст; в конце — "done\n<итог>" или "error\n<причина>".
+/// типизированные события: служебные ошибки никогда не попадают в поле ввода.
 pub fn spawn_stream(
     dir: &Path,
     lang: String,
     threads: usize,
-    status: impl Fn(&str) + Send + 'static,
+    status: impl Fn(PreviewEvent) + Send + 'static,
 ) -> Result<mpsc::SyncSender<StreamMsg>> {
     for (name, len, hash) in FILES {
         verify(&dir.join(name), len, hash)
@@ -200,11 +207,11 @@ pub fn spawn_stream(
                         }
                         frames += pcm.len();
                         let text = apply_stream(&s.push(&pcm), &mut committed, &mut visible);
-                        status(&text);
+                        status(PreviewEvent::Partial(text));
                     }
                     StreamMsg::Stop => {
-                        let text = apply_stream(&s.finish(), &mut committed, &mut visible);
-                        status(&format!("done\n{text}"));
+                        // Final STT reads disk; stale preview is never sent after stop.
+                        status(PreviewEvent::End);
                         break;
                     }
                 }
@@ -212,7 +219,7 @@ pub fn spawn_stream(
             Ok(())
         })();
         if let Err(e) = r {
-            status(&format!("error\n{e:#}"));
+            status(PreviewEvent::Failed(format!("{e:#}")));
         }
     });
     Ok(tx)
