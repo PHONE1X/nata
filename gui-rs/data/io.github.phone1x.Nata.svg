@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#19c2a0"/>
+      <stop offset="0.55" stop-color="#2d8cf0"/>
+      <stop offset="1" stop-color="#6a5cf5"/>
+    </linearGradient>
+    <linearGradient id="mic" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e4f3ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#141a24"/>
+  <rect x="24" y="24" width="208" height="208" rx="42" fill="url(#bg)"/>
+  <g fill="url(#mic)">
+    <rect x="110" y="58" width="36" height="76" rx="18"/>
+    <path d="M84 124c0 26 20 46 44 46s44-20 44-46h14c0 30-21 54-49 59v23h26v14H93v-14h26v-23c-28-5-49-29-49-59z"/>
+  </g>
+  <g fill="#ffffff" opacity="0.9">
+    <rect x="64" y="164" width="8" height="20" rx="4"/>
+    <rect x="80" y="154" width="8" height="40" rx="4"/>
+    <rect x="168" y="154" width="8" height="40" rx="4"/>
+    <rect x="184" y="164" width="8" height="20" rx="4"/>
+  </g>
+</svg>

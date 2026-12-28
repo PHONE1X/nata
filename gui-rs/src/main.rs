@@ -85,6 +85,13 @@ fn local_whisper_ready() -> bool {
     p.is_file()
 }
 
+fn rupunct_ready() -> bool {
+    let d = home_dir().join(".local/share/whisper-dictate/rupunct");
+    d.join("venv/bin/python").is_file()
+        && d.join("polish-rupunct.py").is_file()
+        && d.join("rupunct_small_int8.onnx").is_file()
+}
+
 /// Однокнопочная настройка: выбирает рабочий STT (локальный сервер → OpenRouter
 /// по ключу → локальный whisper) и чистку (Gemini по ключу → локальные правила).
 fn quick_setup(also_bind: bool, local_only: bool) -> Result<String, String> {
@@ -121,9 +128,22 @@ fn quick_setup(also_bind: bool, local_only: bool) -> Result<String, String> {
         lines.push("STT: не выбран — нет локального сервера и ключа OpenRouter. Добавь ключ на странице «API-ключи» и нажми ещё раз.".into());
     }
     if local_only {
-        let mode = if config::get("POLISH", "off") == "rules" { "rules" } else { "off" };
+        let mode = if rupunct_ready() {
+            "small"
+        } else if config::get("POLISH", "off") == "rules" {
+            "rules"
+        } else {
+            "off"
+        };
         changes.push(("POLISH".into(), mode.into()));
-        lines.push(format!("Чистка: {mode}; текст в Gemini не отправляется. Облачный режим можно включить отдельно."));
+        let what = if mode == "small" {
+            "RUPunct Small — локальная пунктуация/регистр"
+        } else if mode == "rules" {
+            "локальные правила"
+        } else {
+            "без чистки"
+        };
+        lines.push(format!("Чистка: {what}; текст в Gemini не отправляется. Облачный режим можно включить отдельно."));
     } else if gemini_key_present() {
         changes.push(("POLISH".into(), "on".into()));
         lines.push("Чистка: Gemini (облако) — ключ Google найден".into());
@@ -175,14 +195,18 @@ fn overview() -> gtk::Box {
         let out_label = qout_a.clone();
         ui::job(b, &out_label, move || quick_setup(bind, false));
     });
-    let inst = ui::action(&quick, "Установить TinyASR и включить полностью локальную диктовку");
+    let inst = ui::action(&quick, "Установить и настроить всё локально: TinyASR + RUPunct Small (1 клик)");
     let ibind = bind_box.clone();
     let qout_b = qout.clone();
     inst.connect_clicked(move |b| {
         let bind = ibind.is_active();
         let out_label = qout_b.clone();
         ui::job(b, &out_label, move || {
-            let mut msg = runtime::setup(&["tinyasr", "install"])?;
+            let mut msg = String::new();
+            msg.push_str("Устанавливаю локальный TinyASR (~40 МБ, сборка Rust)…\n");
+            msg.push_str(&runtime::setup(&["tinyasr", "install"])?);
+            msg.push_str("\nУстанавливаю RUPunct Small (~30 МБ, onnxruntime+tokenizers в venv)…\n");
+            msg.push_str(&runtime::setup(&["rupunct", "install"])?);
             msg.push('\n');
             msg.push_str(&quick_setup(bind, true)?);
             Ok(msg)
@@ -196,7 +220,7 @@ fn overview() -> gtk::Box {
         l.set_halign(gtk::Align::Start);
         quick.append(&l);
     }
-    ui::note(&quick, "Ключ OpenRouter нужен только если нет локального STT-сервера (облачное распознавание). Ключ Google AI Studio включает облачную чистку Gemini; без него работает локальная чистка правилами.");
+    ui::note(&quick, "Ключ OpenRouter нужен только если нет локального STT-сервера (облачное распознавание). Ключ Google AI Studio включает облачную чистку Gemini; без ключей работает локальная связка TinyASR + RUPunct Small (или правила).");
     let g = ui::group(&p, "Автонастройка");
     ui::note(&g,"План только читает сведения о системе. Применение может скачать модели, изменить распознавание и запросить установку ускорителя. После применения заново откройте настройки, чтобы перечитать изменённые значения.");
     let out = ui::output(&g);
@@ -413,19 +437,101 @@ fn window(app: &adw::Application) {
     win.set_content(Some(&outer));
     win.present();
 }
+fn preview_window(app: &adw::Application, path: String) {
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+    let win = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Nata · живой текст")
+        .default_width(760)
+        .default_height(220)
+        .build();
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    outer.set_margin_top(14);
+    outer.set_margin_bottom(14);
+    outer.set_margin_start(16);
+    outer.set_margin_end(16);
+    let head = gtk::Label::builder()
+        .label("● Живой текст · TinyASR streaming (повышенная нагрузка на CPU)")
+        .xalign(0.)
+        .wrap(true)
+        .build();
+    head.add_css_class("heading");
+    outer.append(&head);
+    let text = gtk::Label::builder()
+        .label("Слушаю…")
+        .xalign(0.)
+        .yalign(0.)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .selectable(true)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    outer.append(&text);
+    win.set_content(Some(&outer));
+    win.present();
+    let weak = win.downgrade();
+    let text_lbl = text.clone();
+    let mut closing = false;
+    let win_close = win.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+        let Some(_w) = weak.upgrade() else { return glib::ControlFlow::Break };
+        let data = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut it = data.splitn(2, '\n');
+        let status = it.next().unwrap_or("").trim();
+        let body = it.next().unwrap_or("").trim();
+        match status {
+            "recording" => {
+                let shown = if body.chars().count() > 1300 {
+                    format!("…{}", body.chars().rev().take(1300).collect::<String>().chars().rev().collect::<String>())
+                } else { body.to_owned() };
+                text_lbl.set_text(if shown.is_empty() { "Слушаю…" } else { &shown });
+            }
+            "done" => {
+                text_lbl.set_text(if body.is_empty() { "Готово" } else { body });
+                if !closing {
+                    closing = true;
+                    let w = win_close.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || { w.close(); });
+                }
+            }
+            "error" => {
+                text_lbl.set_text(if body.is_empty() { "Ошибка стриминга" } else { body });
+                if !closing {
+                    closing = true;
+                    let w = win_close.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(3500), move || { w.close(); });
+                }
+            }
+            "cancelled" => { win_close.close(); return glib::ControlFlow::Break; }
+            _ => {}
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
 fn main() -> glib::ExitCode {
-    match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(|a| a.to_str())
-    {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
         Some("--version") => {
             println!("whisper-dictate-gui {}", env!("CARGO_PKG_VERSION"));
             return glib::ExitCode::SUCCESS;
         }
         Some("--help" | "-h") => {
-            println!("whisper-dictate-gui [--help|--version]\nБез аргументов: открыть настройки Nata. Эти два флага не запускают GTK, микрофон или сервисы.");
+            println!("whisper-dictate-gui [--help|--version]\nБез аргументов: открыть настройки Nata. Эти два флага не запускают GTK, микрофон или сервисы.\n--preview FILE: окно живого предпросмотра (запускает Nata при STREAMING=on).");
             return glib::ExitCode::SUCCESS;
+        }
+        Some("--preview") => {
+            let Some(path) = args.get(2).cloned() else {
+                eprintln!("--preview требует путь к state-файлу");
+                return glib::ExitCode::FAILURE;
+            };
+            let app = adw::Application::builder()
+                .application_id("io.github.phone1x.Nata.preview")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.connect_activate(move |app| preview_window(app, path.clone()));
+            return app.run_with_args::<&str>(&[]);
         }
         Some(_) => {
             eprintln!("Неизвестный аргумент. Используйте --help.");
@@ -440,6 +546,7 @@ fn main() -> glib::ExitCode {
     app.connect_activate(window);
     app.run()
 }
+
 #[cfg(test)]
 mod tests {
     #[test]

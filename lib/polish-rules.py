@@ -20,7 +20,7 @@ AUTO_RULES_FILE = os.path.expanduser(
     os.environ.get("POLISH_RULES_AUTO_FILE", "~/.config/whisper-dictate/polish-rules-auto.tsv")
 )
 
-FILLERS = r"(?:ну|вот|короче|как бы|типа|значит|ээ+|эм+|мм+|а-а+|аа+)"
+FILLERS = r"(?:ну|вот|короче|как бы|ээ+|эм+|мм+|а-а+|аа+)"
 
 
 def clean(text: str) -> str:

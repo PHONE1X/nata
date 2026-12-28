@@ -19,7 +19,8 @@ state=Path(os.environ.get("XDG_STATE_HOME") or home/".local/state")
 if not data.is_absolute() or not state.is_absolute():
     raise SystemExit("XDG dirs must be absolute")
 desktop=data/"applications/io.github.phone1x.Nata.desktop"
-targets={"bin":binp,"desktop":desktop}
+icon=data/"icons/hicolor/scalable/apps/io.github.phone1x.Nata.svg"
+targets={"bin":binp,"desktop":desktop,"icon":icon}
 root=state/"nata-gui-installs"
 def digest(p):
     with p.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
@@ -58,8 +59,15 @@ for dest in targets.values():
 # Avoid ambiguous Desktop Entry escaping for unusual home names. Whitespace is OK.
 if any(c in str(binp) for c in '"\\$\x60\n\r\t'):
     raise SystemExit("Unusual HOME path: create a manually escaped desktop Exec entry")
-exe='"'+str(binp).replace("%","%%")+'"'
+# Quotes only when the path actually needs them: some launchers (Spotlight/ii) parse
+# Exec naively and treat a quoted absolute command as missing. For simple paths
+# like /home/user/.local/bin/whisper-dictate-gui leave it unquoted.
+exe_core=str(binp).replace("%","%%")
+exe = f'"{exe_core}"' if any(c.isspace() for c in str(binp)) else exe_core
 entry=(HERE/"data/io.github.phone1x.Nata.desktop.in").read_text().replace("@NATA_EXEC@",exe).encode()
+icon_src=HERE/"data/io.github.phone1x.Nata.svg"
+if not icon_src.is_file():
+    raise SystemExit("Missing icon: "+str(icon_src))
 root.mkdir(mode=0o700,parents=True,exist_ok=True)
 p=Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"),dir=root))
 for n,dest in targets.items():
@@ -68,9 +76,10 @@ done=[]
 try:
     replace(binp,binary,0o755);done.append("bin")
     replace(desktop,entry,0o644);done.append("desktop")
+    replace(icon,icon_src,0o644);done.append("icon")
     (p/"manifest.json").write_text(json.dumps({n:{"new":digest(d)} for n,d in targets.items()}))
 except Exception:
     for n in reversed(done): restore(targets[n],p/n)
     raise
-print("Installed:",binp,"\nDesktop:",desktop,"\nBackup:",p)
+print("Installed:",binp,"\nDesktop:",desktop,"\nIcon:",icon,"\nBackup:",p)
 print("Rollback: python3 install.py --rollback",repr(str(p)))

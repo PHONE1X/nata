@@ -18,6 +18,7 @@
 #   whisper-dictate-setup auto local | auto cloud   автонастройка распознавания
 #   whisper-dictate-setup last                    что было в последнем задании
 #   whisper-dictate-setup tinyasr [install|status|uninstall]  локальный TinyASR ru (:19002)
+#   whisper-dictate-setup rupunct [install|status|uninstall]  RUPunct Small (пунктуация/регистр, ~29 МБ)
 #
 # Секреты читаются только со stdin / скрытым вводом, в argv не передаются.
 
@@ -108,6 +109,9 @@ switch "$args[1]"
         exit $status
     case tinyasr
         wd_tinyasr $args[2..-1]
+        exit $status
+    case rupunct
+        wd_rupunct $args[2..-1]
         exit $status
     case gpu plan accel ollama stt-models
         wd_engines $args

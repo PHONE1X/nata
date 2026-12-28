@@ -17,12 +17,16 @@ const FIELDS: &[&str] = &[
     "POLISH_LEARN_EVERY",
     "POLISH_LEARN_TARGET",
     "POLISH_AUTO_SWITCH",
+    "POLISH_MIN_WORDS",
+    "POLISH_MIN_CHARS",
+    "POLISH_LEARN_MAX_PAIRS",
     "STT_QUIET_MEAN",
     "STT_QUIET_TARGET",
     "STT_QUIET_MAX_GAIN",
     "WHISPER_FILTER",
     "RECORD_TARGET",
     "RECORD_FALLBACK_TARGET",
+    "STREAMING",
 ];
 fn read_code(p: &Path) -> Option<String> {
     let m = fs::metadata(p).ok()?;

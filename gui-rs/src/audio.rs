@@ -97,7 +97,7 @@ pub fn build() -> gtk::Box {
             f_edit.set_text(&name);
         }
     });
-    ui::note(&devices, "auto — первый реальный ALSA-вход. В no-translate резерв используется при цифровой тишине основной дорожки (пик ≤ −80 дБ), если резервная слышна. Для FIFINE выберите полное имя обнаруженного устройства; при отключённом микрофоне имя можно сохранить вручную.");
+    ui::note(&devices, "auto — первый ALSA-вход; off — без резерва. При совпадении с основным вторая запись не нужна. В no-translate резерв используется при цифровой тишине основной дорожки (пик ≤ −80 дБ), или нечитаемом основном WAV, если резервная слышна. Для FIFINE выберите полное имя обнаруженного устройства; при отключённом микрофоне имя можно сохранить вручную.");
     let search = ui::action(&devices, "Обновить список входов");
     let discovery = ui::output(&devices);
     let (a, b, c) = (p_select.clone(), f_select.clone(), discovery.clone());
@@ -106,12 +106,12 @@ pub fn build() -> gtk::Box {
 
     let signal = ui::group(&page, "Обработка для распознавания");
     let filter0 = config::get("WHISPER_FILTER", FILTER);
-    let filter = ui::entry(&signal, "Фильтр FFmpeg (WHISPER_FILTER)", &filter0);
+    let filter = ui::entry(&signal, "Фильтр whisper.cpp (WHISPER_FILTER)", &filter0);
     ui::note(
         &signal,
-        "Это цепочка обработки для распознавания, а не глобальный профиль EasyEffects.",
+        "Только для whisper.cpp. Не меняет EasyEffects и не накладывается на HTTP-запросы к TinyASR, GigaAM или OpenRouter.",
     );
-    let q = ui::group(&page, "Подъём тихой речи");
+    let q = ui::group(&page, "Подъём тихой речи для HTTP-STT");
     let mean0 = config::get("STT_QUIET_MEAN", "");
     let target0 = config::get("STT_QUIET_TARGET", "");
     let gain0 = config::get("STT_QUIET_MAX_GAIN", "");
@@ -134,6 +134,13 @@ pub fn build() -> gtk::Box {
             ui::note(&q, &format!("{key}: поддержка установленным ядром не обнаружена. Можно подготовить конфигурацию, но её действие не гарантируется."));
         }
     }
+    let stream_group = ui::group(&page, "Живой предпросмотр текста (стриминг)");
+    let streaming0 = config::get("STREAMING", "off");
+    let streaming = gtk::CheckButton::with_label("Показывать текст в реальном времени во время записи (TinyASR streaming)");
+    streaming.set_active(streaming0.eq_ignore_ascii_case("on") || streaming0 == "1");
+    stream_group.append(&streaming);
+    ui::note(&stream_group, "ОТДЕЛЬНАЯ ОПЦИЯ. При включении во время записи текст появляется и обновляется ПРЯМО В ЦЕЛЕВОМ ОКНЕ — там, куда затем будет вставлен итог (отдельное окно предпросмотра не создаётся). Если фокус ушёл из целевого окна, обновления приостанавливаются. На стопе промежуточный текст обновляется до итогового прямо в том же месте (обычно меняется только хвост; если итог совпал — ничего не перепечатывается). НАГРУЗКА НА CPU ЗАМЕТНО ВЫРАСТАЕТ: модель считается постоянно, пока идёт запись (даже если вы молчите). При выключении стриминг не запускается, поведение как раньше.");
+
     let controls = ui::group(&page, "Сохранение");
     let save = ui::action(&controls, "Сохранить аудио");
     let status = ui::output(&controls);
@@ -144,6 +151,7 @@ pub fn build() -> gtk::Box {
         ("STT_QUIET_MEAN".into(), mean0),
         ("STT_QUIET_TARGET".into(), target0),
         ("STT_QUIET_MAX_GAIN".into(), gain0),
+        ("STREAMING".into(), streaming0),
     ];
     let baseline = Arc::new(Mutex::new(baseline));
     save.connect_clicked(move |btn| {
@@ -154,6 +162,7 @@ pub fn build() -> gtk::Box {
             mean.text(),
             target.text(),
             gain.text(),
+            if streaming.is_active() { "on".into() } else { "off".into() },
         ];
         let before = match baseline.lock() {
             Ok(b) => b.clone(),

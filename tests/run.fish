@@ -19,6 +19,14 @@ set -gx STUB_CLIP_FILE $T/clip.txt
 set -gx WHISPER_DICTATE_SYSCONFDIR $T/etc
 set -gx HYPR_CONFIG_DIR $T/hypr
 set -e HYPRLAND_INSTANCE_SIGNATURE
+# Do not ping cloud APIs with synthetic (or inherited) credentials.
+set -e OPENROUTER_API_KEY; set -e GEMINI_API_KEY; set -e GROQ_API_KEY
+set -gx HTTPS_PROXY http://127.0.0.1:1
+set -gx HTTP_PROXY $HTTPS_PROXY
+set -gx https_proxy $HTTPS_PROXY
+set -gx http_proxy $HTTP_PROXY
+set -gx NO_PROXY localhost,127.0.0.1
+set -gx no_proxy $NO_PROXY
 set -gx PATH $repo/tests/stubs $repo/bin $PATH
 set -l S $repo/bin/whisper-dictate-setup
 set -l D $repo/bin/whisper-dictate
@@ -123,7 +131,7 @@ set -gx DICTATE_MODEL m.bin
 set -gx DICTATE_VAD_MODEL m.bin
 $D --test >$T/selftest.out 2>&1
 check "--test: без FAIL → код 0" test $status -eq 0
-check "--test --full: прогон whisper" sh -c "$D --test --full 2>&1 | grep -q 'whisper отработал'"
+check "--test --full: прогон whisper" sh -c "STUB_SECRET_DIR=$T/empty-sec XDG_CONFIG_HOME=$T/empty-conf $D --test --full 2>&1 | grep -q 'whisper отработал'"
 set -gx DICTATE_MODEL_DIR $T/nomodels
 $D --test >/dev/null 2>&1
 check "--test: нет модели → код 1" test $status -eq 1
