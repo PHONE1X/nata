@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Nata
-Name[ru]=Nata · Диктовка
+Name[ru]=Ната (Nata) · Диктовка
 GenericName=Dictation settings
 GenericName[ru]=Настройки диктовки
 Comment=Configure dictation, microphone and hotkey
@@ -9,6 +9,6 @@ Comment[ru]=Настроить распознавание, звук и горя�
 Exec=@NATA_EXEC@
 Icon=io.github.phone1x.Nata
 Categories=AudioVideo;Audio;
-Keywords=диктовка;микрофон;whisper;GigaAM;
+Keywords=ната;Nata;диктовка;микрофон;whisper;GigaAM;TinyASR;RUPunct;
 Terminal=false
 StartupNotify=true

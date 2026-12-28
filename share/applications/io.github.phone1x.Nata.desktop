@@ -9,6 +9,6 @@ Comment[ru]=Голосовая диктовка: локальный TinyASR/Giga
 Exec=whisper-dictate-gui
 Icon=io.github.phone1x.Nata
 Categories=AudioVideo;Audio;
-Keywords=dictate;whisper;tinyasr;gigaam;speech;voice;диктовка;голос;
+Keywords=dictate;whisper;tinyasr;gigaam;speech;voice;диктовка;голос;ната;Nata;
 StartupNotify=true
 Terminal=false
