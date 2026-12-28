@@ -118,7 +118,7 @@ dictate_polish_text (POLISH=on, успешный ответ Gemini)
                     меняет в dictate.conf POLISH=on → POLISH=rules
 ```
 
-После переключения `POLISH=rules` Gemini больше не вызывается, обучение останавливается. Состояние (сколько пар обработано) — `~/.local/state/dictate/polish-learn.json`, лог — `polish-learn.log`.
+Порог вызова Gemini: `POLISH_MIN_WORDS` (5) и `POLISH_MIN_CHARS` (40) — более короткие тексты не отправляются в облако. Автопереключение срабатывает при `POLISH_LEARN_TARGET` правилах ИЛИ при `POLISH_LEARN_MAX_PAIRS` обработанных парах (по умолчанию 30), если `POLISH_AUTO_SWITCH=on`. После переключения `POLISH=rules` Gemini больше не вызывается, обучение останавливается. Состояние (сколько пар обработано) — `~/.local/state/dictate/polish-learn.json`, лог — `polish-learn.log`.
 
 ## Локальный TinyASR
 

@@ -326,7 +326,11 @@ set -g POLISH_RULES_AUTO_FILE (wd_conf POLISH_RULES_AUTO_FILE $WD_USER_DIR/polis
 set -g POLISH_LEARN (wd_conf POLISH_LEARN off)
 set -g POLISH_LEARN_EVERY (wd_conf POLISH_LEARN_EVERY 6)
 set -g POLISH_LEARN_TARGET (wd_conf POLISH_LEARN_TARGET 15)
+set -g POLISH_LEARN_MAX_PAIRS (wd_conf POLISH_LEARN_MAX_PAIRS 30)
 set -g POLISH_AUTO_SWITCH (wd_conf POLISH_AUTO_SWITCH off)
+# Порог вызова Gemini: короче — вставляем без чистки (0 отключает порог).
+set -g POLISH_MIN_WORDS (wd_conf POLISH_MIN_WORDS 5)
+set -g POLISH_MIN_CHARS (wd_conf POLISH_MIN_CHARS 40)
 set -g POLISH_PROMPT_FILE $WD_USER_DIR/polish-prompt.txt
 
 # Whisper на тишине и шуме дописывает фразы из субтитров YouTube, на которых
@@ -645,7 +649,11 @@ function dictate_polish_text --argument-names seq text
     # отправляем корректору: там риск изменить смысл или литерал важнее
     # запятых. Порог: меньше 5 слов или 40 символов.
     set -l nwords (count (string match -ra '\S+' -- "$text"))
-    if test $nwords -lt 5; or test (string length -- "$text") -lt 40
+    set -l min_words 5
+    set -l min_chars 40
+    if string match -qr '^[0-9]+$' -- "$POLISH_MIN_WORDS"; set min_words $POLISH_MIN_WORDS; end
+    if string match -qr '^[0-9]+$' -- "$POLISH_MIN_CHARS"; set min_chars $POLISH_MIN_CHARS; end
+    if test $nwords -lt $min_words; or test (string length -- "$text") -lt $min_chars
         dictate_log "POLISH $seq: короткая реплика — вставляю без чистки"
         return 0
     end
@@ -745,6 +753,7 @@ function dictate_polish_learn --argument-names raw polished
     env POLISH_RULES_FILE=$rulesf POLISH_RULES_AUTO_FILE=$rulesaf POLISH_KEY_FILE=$keyf \
         POLISH_MODEL=$POLISH_MODEL POLISH_URL=$POLISH_URL \
         POLISH_LEARN_EVERY=$POLISH_LEARN_EVERY POLISH_LEARN_TARGET=$POLISH_LEARN_TARGET \
+        POLISH_LEARN_MAX_PAIRS=$POLISH_LEARN_MAX_PAIRS \
         POLISH_AUTO_SWITCH=$POLISH_AUTO_SWITCH DICTATE_USER_CONF=$WD_USER_CONF \
         python3 $WD_LIBDIR/polish-learn.py >/dev/null 2>&1 &
 end
@@ -2246,6 +2255,7 @@ switch "$argv[1]"
         env POLISH_RULES_FILE=$rulesf POLISH_RULES_AUTO_FILE=$rulesaf POLISH_KEY_FILE=$keyf \
             POLISH_MODEL=$POLISH_MODEL POLISH_URL=$POLISH_URL \
             POLISH_LEARN_EVERY=$POLISH_LEARN_EVERY POLISH_LEARN_TARGET=$POLISH_LEARN_TARGET \
+            POLISH_LEARN_MAX_PAIRS=$POLISH_LEARN_MAX_PAIRS \
             POLISH_AUTO_SWITCH=$POLISH_AUTO_SWITCH DICTATE_USER_CONF=$WD_USER_CONF \
             python3 $WD_LIBDIR/polish-learn.py --force
         exit 0

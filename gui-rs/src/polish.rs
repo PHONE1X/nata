@@ -118,6 +118,9 @@ fn learn_summary() -> String {
     let every = config::get("POLISH_LEARN_EVERY", "6");
     let target_s = config::get("POLISH_LEARN_TARGET", "15");
     let target: usize = target_s.parse().unwrap_or(15);
+    let max_pairs = config::get("POLISH_LEARN_MAX_PAIRS", "30");
+    let min_words = config::get("POLISH_MIN_WORDS", "5");
+    let min_chars = config::get("POLISH_MIN_CHARS", "40");
     let auto_path = expand_home(&config::get(
         "POLISH_RULES_AUTO_FILE",
         "~/.config/whisper-dictate/polish-rules-auto.tsv",
@@ -138,7 +141,7 @@ fn learn_summary() -> String {
     };
     let onoff = |v: &str| if matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true") { "вкл" } else { "выкл" };
     let mut out = format!(
-        "Сейчас: {mode_txt} · обучение правил: {} · автопереключение: {} (каждые {every} пар, порог {target}) · пар: {pairs} (разобрано {processed}) · автоправил: {auto_rules} · ручных правил: {user_rules}",
+        "Сейчас: {mode_txt} · обучение правил: {} · автопереключение: {} (каждые {every} пар, порог {target}, макс. пар {max_pairs}) · порог Gemini: {min_words} слов / {min_chars} симв. · пар: {pairs} (разобрано {processed}) · автоправил: {auto_rules} · ручных правил: {user_rules}",
         onoff(&learn),
         onoff(&auto_switch)
     );
@@ -188,6 +191,13 @@ pub fn build() -> gtk::Box {
     ui::note(&mode, "Локальные правила: без сети и LLM — убирают слова-паразиты, повторы, лишние пробелы, ставят заглавные буквы; плюс ваши замены из файла правил (TSV: что_заменить<TAB>на_что). Качество экспериментальное.");
     ui::note(&mode, "Выбор взаимоисключающий. Исходный текст отключает только постобработку: отдельно выбранное облачное распознавание может отправлять аудио. При Gemini распознанный текст передаётся Google, даже если само распознавание локальное. Проверьте конфиденциальность перед включением.");
 
+    let threshold_group = ui::group(&page, "Когда вызывать Gemini");
+    let min_words0 = config::get("POLISH_MIN_WORDS", "5");
+    let min_chars0 = config::get("POLISH_MIN_CHARS", "40");
+    let min_words = ui::entry(&threshold_group, "Минимум слов для Gemini (POLISH_MIN_WORDS)", &min_words0);
+    let min_chars = ui::entry(&threshold_group, "Минимум символов для Gemini (POLISH_MIN_CHARS)", &min_chars0);
+    ui::note(&threshold_group, "Если в тексте меньше слов или символов — Gemini не вызывается, текст идёт без облачной чистки (как есть). Подними пороги (например 20 слов / 150 символов), чтобы Gemini работал только на длинных диктовках и почти не добавлял задержку; 0 отключает соответствующий порог.");
+
     let rules_group = ui::group(&page, "Параметры локальных правил");
     let rules0 = config::get(
         "POLISH_RULES_FILE",
@@ -201,6 +211,7 @@ pub fn build() -> gtk::Box {
     let auto_switch0 = config::get("POLISH_AUTO_SWITCH", "off");
     let every0 = config::get("POLISH_LEARN_EVERY", "6");
     let target0 = config::get("POLISH_LEARN_TARGET", "15");
+    let max_pairs0 = config::get("POLISH_LEARN_MAX_PAIRS", "30");
     let auto_file0 = config::get(
         "POLISH_RULES_AUTO_FILE",
         "~/.config/whisper-dictate/polish-rules-auto.tsv",
@@ -213,8 +224,9 @@ pub fn build() -> gtk::Box {
     learn_group.append(&auto_switch);
     let every = ui::entry(&learn_group, "Пар на один запрос к Gemini (POLISH_LEARN_EVERY)", &every0);
     let target = ui::entry(&learn_group, "Сколько правил до автопереключения (POLISH_LEARN_TARGET)", &target0);
+    let max_pairs = ui::entry(&learn_group, "Максимум пар обучения до автопереключения (POLISH_LEARN_MAX_PAIRS)", &max_pairs0);
     let auto_file = ui::entry(&learn_group, "Файл автоправил (POLISH_RULES_AUTO_FILE)", &auto_file0);
-    ui::note(&learn_group, "Работает, пока режим Gemini (POLISH=on): пары «сырой текст → ответ Gemini» сохраняются локально в ~/.local/state/dictate/polish-pairs.jsonl (это текст диктовок!). Раз в N пар Gemini предлагает короткие замены; проверенные строки пишутся в файл автоправил и подхватываются режимом локальных правил. После достижения порога при включённом автопереключении POLISH станет rules, и Gemini перестанет вызываться.");
+    ui::note(&learn_group, "Работает, пока режим Gemini (POLISH=on): пары «сырой текст → ответ Gemini» сохраняются локально в ~/.local/state/dictate/polish-pairs.jsonl (это текст диктовок!). Раз в N пар Gemini предлагает короткие замены; проверенные строки пишутся в файл автоправил и подхватываются режимом локальных правил. После достижения порога правил ИЛИ максимума пар при включённом автопереключении POLISH станет rules, и Gemini перестанет вызываться.");
     let learn_now = ui::action(&learn_group, "Собрать правила из накопленных пар сейчас");
     let learn_status = ui::output(&learn_group);
     let summary_after = summary.clone();
@@ -273,7 +285,10 @@ pub fn build() -> gtk::Box {
         "POLISH_LEARN",
         "POLISH_LEARN_EVERY",
         "POLISH_LEARN_TARGET",
+        "POLISH_LEARN_MAX_PAIRS",
         "POLISH_AUTO_SWITCH",
+        "POLISH_MIN_WORDS",
+        "POLISH_MIN_CHARS",
     ]
     .iter()
     .copied()
@@ -300,6 +315,9 @@ pub fn build() -> gtk::Box {
         ("POLISH_LEARN_EVERY".into(), every0),
         ("POLISH_LEARN_TARGET".into(), target0),
         ("POLISH_AUTO_SWITCH".into(), auto_switch0),
+        ("POLISH_MIN_WORDS".into(), min_words0),
+        ("POLISH_MIN_CHARS".into(), min_chars0),
+        ("POLISH_LEARN_MAX_PAIRS".into(), max_pairs0),
     ];
     let baseline = Arc::new(Mutex::new(baseline));
     btn.connect_clicked(move |btn| {
@@ -316,6 +334,9 @@ pub fn build() -> gtk::Box {
             every.text().to_string(),
             target.text().to_string(),
             if auto_switch.is_active() { "on".into() } else { "off".into() },
+            min_words.text().to_string(),
+            min_chars.text().to_string(),
+            max_pairs.text().to_string(),
         ];
         // Turning Gemini on explicitly means the displayed model, timeout and
         // path are also intended, even if an unavailable config key used a UI default.
@@ -332,6 +353,9 @@ pub fn build() -> gtk::Box {
                 "POLISH_RULES_AUTO_FILE" if key_path(new).is_err() => Some("Укажите абсолютный путь к файлу автоправил или путь начиная с ~/."),
                 "POLISH_LEARN_EVERY" if !matches!(new.parse::<u32>(), Ok(n) if (1..=100).contains(&n)) => Some("Укажите целое число от 1 до 100."),
                 "POLISH_LEARN_TARGET" if !matches!(new.parse::<u32>(), Ok(n) if (1..=500).contains(&n)) => Some("Укажите целое число от 1 до 500."),
+                "POLISH_LEARN_MAX_PAIRS" if !matches!(new.parse::<u32>(), Ok(n) if n <= 10000) => Some("Укажите целое число от 0 до 10000 (0 — без ограничения)."),
+                "POLISH_MIN_WORDS" if !matches!(new.parse::<u32>(), Ok(n) if n <= 1000) => Some("Укажите целое число от 0 до 1000 (0 — без порога)."),
+                "POLISH_MIN_CHARS" if !matches!(new.parse::<u32>(), Ok(n) if n <= 100000) => Some("Укажите целое число от 0 до 100000 (0 — без порога)."),
                 _ => None,
             };
             if let Some(err) = error { status.set_label(err); return; }

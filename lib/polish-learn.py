@@ -35,6 +35,7 @@ LOG = path_env("POLISH_LEARN_LOG", "~/.local/state/dictate/polish-learn.log")
 LOCK = path_env("POLISH_LEARN_LOCK", "~/.local/state/dictate/polish-learn.lock")
 EVERY = max(1, int(os.environ.get("POLISH_LEARN_EVERY", "6") or 6))
 TARGET = max(1, int(os.environ.get("POLISH_LEARN_TARGET", "15") or 15))
+MAX_PAIRS = max(0, int(os.environ.get("POLISH_LEARN_MAX_PAIRS", "30") or 0))
 AUTO_SWITCH = (os.environ.get("POLISH_AUTO_SWITCH", "off") or "off").lower() in ("on", "1", "yes", "true")
 MODEL = os.environ.get("POLISH_MODEL", "gemini-3.1-flash-lite")
 URL = os.environ.get(
@@ -330,8 +331,11 @@ def main():
                     f.write(f"{pat}\t{rep}\n")
             os.chmod(AUTO_RULES, 0o600)
         total = count_rules([AUTO_RULES, USER_RULES])
+        processed = int(state.get("processed", processed))
         msg = f"обработано новых пар: {len(batch)}, добавлено правил: {len(new_rules)}, всего правил: {total}"
-        if AUTO_SWITCH and total >= TARGET:
+        reached_rules = total >= TARGET
+        reached_pairs = MAX_PAIRS > 0 and processed >= MAX_PAIRS
+        if AUTO_SWITCH and (reached_rules or reached_pairs):
             conf_polish = ""
             try:
                 with open(CONF, encoding="utf-8") as f:
@@ -340,9 +344,11 @@ def main():
                             conf_polish = ln.split("=", 1)[1].strip()
             except OSError:
                 pass
+            reason = (f"достигнут порог {TARGET} правил" if reached_rules
+                      else f"обучение ограничено {MAX_PAIRS} парами")
             if conf_polish == "on":
                 if set_conf_polish_rules():
-                    msg += f"; достигнут порог {TARGET} — POLISH переключён на rules (Gemini отключён)"
+                    msg += f"; {reason} — POLISH переключён на rules (Gemini отключён)"
                 else:
                     msg += "; но не удалось переключить POLISH на rules"
             elif conf_polish:

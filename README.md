@@ -142,6 +142,7 @@ wl-copy + ydotool Ctrl+V в целевое окно (Hyprland возвращае
 - Автоправила: `~/.config/whisper-dictate/polish-rules-auto.tsv` — их пишет `lib/polish-learn.py`.
 - Обучение: `POLISH_LEARN=on` — при успешной чистке Gemini пара «сырой → чистый» сохраняется в `~/.local/state/dictate/polish-pairs.jsonl` (0600, это текст диктовок). Раз в `POLISH_LEARN_EVERY` пар (по умолчанию 6) Gemini предлагает короткие замены, они проверяются по реальным парам и дописываются в автоправила. При `POLISH_AUTO_SWITCH=on` и достижении `POLISH_LEARN_TARGET` правил (по умолчанию 15) `POLISH` автоматически становится `rules`, и Gemini перестаёт вызываться.
 - Ручной сбор: `whisper-dictate --learn-rules` или кнопка в GUI.
+- Экономия времени Gemini: `POLISH_MIN_WORDS` / `POLISH_MIN_CHARS` — короче порога текст вставляется без облачной чистки (0 отключает порог); `POLISH_LEARN_MAX_PAIRS` — жёсткий предел обучения, после него автопереключение на `rules` даже при недоборе `POLISH_LEARN_TARGET`. Полностью без Gemini: `POLISH=rules` (0.02 с) или `POLISH=off`.
 - В GUI на странице «Чистка текста» видно: текущий режим, включено ли обучение/автопереключение, сколько накоплено/разобрано пар и сколько правил.
 
 ---
