@@ -1,6 +1,6 @@
 [package]
 name = "nata-settings"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.100"
 description = "Нативные настройки голосовой диктовки Nata"
