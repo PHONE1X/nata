@@ -1,3 +1,5 @@
+#[path = "desktop_update.rs"]
+mod update_screen;
 use crate::{
     platform::{self as os, Provider, Target, TrayEvent},
     recorder::{self, Recorder},
@@ -125,6 +127,7 @@ struct App {
     history: String,
     jobs: Vec<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
+    update_page: update_screen::UpdatePage,
     edit_widget_sync: bool,
     edit_polish_sync: Polish,
     edit_backend_sync: Backend,
@@ -152,6 +155,7 @@ impl App {
             Arc::new(RwLock::new(s.clone())),
             Arc::new(Mutex::new(Status {
                 phase: "Готова".into(),
+                last_meta: Self::summary(&p),
                 ..Default::default()
             })),
         );
@@ -175,6 +179,13 @@ impl App {
                 &st.stream_text,
             ))
         })?);
+        let pos = s.floating_position;
+        tray.set_usage(
+            s.tray_click_dictates,
+            s.floating_mic,
+            pos.map(|v| v[0]),
+            pos.map(|v| v[1]),
+        );
         let quit = Arc::new(AtomicBool::new(false));
         let (qt, st, ac, ct, path, tr) = (
             quit.clone(),
@@ -202,9 +213,8 @@ impl App {
                         }
                     }
                     TrayEvent::MouseToggle => {
-                        let t = os::target().or_else(|| {
-                            last_for_toggle.lock().ok().and_then(|g| *g)
-                        });
+                        let t =
+                            os::target().or_else(|| last_for_toggle.lock().ok().and_then(|g| *g));
                         if !busy_events.load(Ordering::Acquire)
                             || st.lock().unwrap().phase == "Идёт запись"
                         {
@@ -212,6 +222,17 @@ impl App {
                         }
                     }
                     TrayEvent::Notice(s) => note(&st, &ct, s),
+                    TrayEvent::FloatingMoved(x, y) => {
+                        let outcome = {
+                            let mut c = overlay_config.write().unwrap();
+                            let mut next = c.clone();
+                            next.floating_position = Some([x, y]);
+                            next.save(&overlay_path).map(|()| *c = next)
+                        };
+                        if let Err(e) = outcome {
+                            note(&st, &ct, format!("Позиция кнопки не сохранена: {e}"));
+                        }
+                    }
                     TrayEvent::ToggleWidget => {
                         let outcome = {
                             let mut c = overlay_config.write().unwrap();
@@ -250,6 +271,7 @@ impl App {
         };
         Ok(Self {
             p,
+            update_page: Default::default(),
             edit_widget_sync: s.widget_enabled,
             edit_polish_sync: s.polish,
             edit_backend_sync: s.backend,
@@ -288,6 +310,8 @@ impl App {
     fn save(&mut self) -> Result<()> {
         self.edit.validate()?;
         let mut ac = self.active.write().unwrap();
+        // Drag positions arrive on the tray thread; an old edit buffer must not overwrite them.
+        self.edit.floating_position = ac.floating_position;
         let old = ac.hotkey.clone();
         self.tray.bind(&self.edit.hotkey)?;
         if let Err(e) = self.edit.save(&self.p.config) {
@@ -295,12 +319,101 @@ impl App {
             return Err(e);
         }
         *ac = self.edit.clone();
+        let pos = ac.floating_position;
+        self.tray.set_usage(
+            ac.tray_click_dictates,
+            ac.floating_mic,
+            pos.map(|v| v[0]),
+            pos.map(|v| v[1]),
+        );
         Ok(())
+    }
+    fn summary(p: &Paths) -> String {
+        match nata_windows::overview::Summary::load(&p.log.with_file_name("last-run.json")) {
+            Ok(Some(s)) => s.text(),
+            Ok(None) => "Сводки ещё нет. Сделайте первую диктовку.".into(),
+            Err(_) => "Не удалось прочитать локальную сводку.".into(),
+        }
+    }
+    fn auto_setup(&self, ctx: &egui::Context) {
+        if self.installing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.busy.swap(true, Ordering::AcqRel) {
+            self.installing.store(false, Ordering::Release);
+            note(
+                &self.state,
+                ctx,
+                "Дождитесь окончания записи или другого действия.",
+            );
+            return;
+        }
+        let busy_guard = self.busy.clone();
+        let (p, ct, st, flag, ac) = (
+            self.p.clone(),
+            ctx.clone(),
+            self.state.clone(),
+            self.installing.clone(),
+            self.active.clone(),
+        );
+        thread::spawn(move || {
+            note(
+                &st,
+                &ct,
+                "Проверяем локальные модели, GigaAM и доступные настройки…",
+            );
+            let result = (|| -> Result<Settings> {
+                let before = ac.read().unwrap().clone();
+                // Credential Manager status only; secret is dropped immediately and never logged.
+                let has_router = os::read_key(Provider::Router).is_ok();
+                let available = nata_windows::overview::probe(
+                    &before,
+                    &p.models,
+                    p.config.parent().context("Нет папки настроек")?,
+                    has_router,
+                );
+                let mut guard = ac.write().unwrap();
+                anyhow::ensure!(
+                    *guard == before,
+                    "Настройки изменились во время проверки. Повторите настройку."
+                );
+                let next = nata_windows::overview::choose(&guard, available)?;
+                next.save(&p.config)?;
+                *guard = next.clone();
+                Ok(next)
+            })();
+            busy_guard.store(false, Ordering::Release);
+            flag.store(false, Ordering::Release);
+            let msg = match result {
+                Ok(s) => format!(
+                    "Выбрано: {:?} + {:?}. {}",
+                    s.backend,
+                    s.polish,
+                    if s.backend == Backend::OpenRouter {
+                        "Ключ найден; доступность облачной модели не проверялась. При диктовке аудио будет отправлено в OpenRouter."
+                    } else {
+                        "Локальный маршрут выбран."
+                    }
+                ),
+                Err(e) => format!("Автонастройка: {e}"),
+            };
+            note(&st, &ct, msg);
+        });
     }
     fn install(&self, ctx: &egui::Context) {
         if self.installing.swap(true, Ordering::AcqRel) {
             return;
         }
+        if self.busy.swap(true, Ordering::AcqRel) {
+            self.installing.store(false, Ordering::Release);
+            note(
+                &self.state,
+                ctx,
+                "Дождитесь окончания записи или другого действия.",
+            );
+            return;
+        }
+        let busy_guard = self.busy.clone();
         let (p, ct, st, flag, ac) = (
             self.p.clone(),
             ctx.clone(),
@@ -310,20 +423,23 @@ impl App {
         );
         thread::spawn(move || {
             let r = (|| -> Result<()> {
-                engine::install(&p.models, |name| {
-                    note(&st, &ct, format!("Загрузка и проверка: {name}"))
-                })?;
-                punct::install(&p.models.join("rupunct"), |name| {
-                    note(&st, &ct, format!("RUPunct: {name}"))
-                })?;
-                let mut cfg = ac.write().unwrap();
-                let mut next = cfg.clone();
-                next.backend = Backend::TinyAsr;
-                next.polish = Polish::Small;
-                next.save(&p.config)?;
-                *cfg = next;
-                Ok(())
+                nata_windows::overview::install_local(
+                    &p.models,
+                    |name| {
+                        note(&st, &ct, format!("Установка: {name}"));
+                    },
+                    || {
+                        let mut cfg = ac.write().unwrap();
+                        let mut next = cfg.clone();
+                        next.backend = Backend::TinyAsr;
+                        next.polish = Polish::Small;
+                        next.save(&p.config)?;
+                        *cfg = next;
+                        Ok(())
+                    },
+                )
             })();
+            busy_guard.store(false, Ordering::Release);
             flag.store(false, Ordering::Release);
             note(
                 &st,
@@ -332,7 +448,7 @@ impl App {
                     Ok(()) => {
                         "TinyASR + RUPunct Small установлены и выбраны. Можно диктовать.".into()
                     }
-                    Err(e) => format!("TinyASR: {e:#}"),
+                    Err(e) => format!("Установка не завершена: {e:#}"),
                 },
             );
         });
@@ -363,6 +479,34 @@ impl App {
                     ctx.copy_text(st.last.clone());
                 }
                 drop(st);
+                if ui.button("Обновить сводку").clicked() {
+                    self.state.lock().unwrap().last_meta = Self::summary(&self.p);
+                }
+                ui.separator();
+                let setup_enabled = !self.installing.load(Ordering::Acquire)
+                    && !self.busy.load(Ordering::Acquire)
+                    && self.state.lock().unwrap().phase == "Готова";
+                ui.strong("Быстрая настройка");
+                ui.label("Автонастройка сначала проверяет TinyASR, затем GigaAM. Если локальные модели недоступны, может выбрать OpenRouter по наличию ключа (будущие записи отправляются в облако). Иначе — настроенный whisper.cpp. Чистка остаётся локальной.");
+                if ui
+                    .add_enabled(
+                        setup_enabled,
+                        egui::Button::new("Настроить всё автоматически"),
+                    )
+                    .clicked()
+                {
+                    self.auto_setup(ctx);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.hyperlink_to(
+                        "Получить ключ OpenRouter ↗",
+                        "https://openrouter.ai/settings/keys",
+                    );
+                    ui.hyperlink_to(
+                        "Получить ключ Google AI Studio ↗",
+                        "https://aistudio.google.com/apikey",
+                    );
+                });
                 ui.separator();
                 ui.collapsing("Сохранённые записи и восстановление", |ui|{
                     ui.label("Записи остаются на этом ПК. Повтор использует сохранённый бэкенд, включая облачный, если он был выбран.");
@@ -395,8 +539,10 @@ impl App {
                 ui.label("Установка загрузит проверенные TinyASR, RUPunct Small и среду ONNX. Звук и текст останутся на этом ПК.");
                 if ui
                     .add_enabled(
-                        !self.installing.load(Ordering::Acquire),
-                        egui::Button::new("Установить TinyASR + RUPunct и настроить всё"),
+                        setup_enabled,
+                        egui::Button::new(
+                            "Установить и настроить всё локально: TinyASR + RUPunct Small (1 клик)",
+                        ),
                     )
                     .clicked()
                 {
@@ -667,9 +813,22 @@ impl App {
                 }
             }
             5 => {
-                ui.heading("Хоткей и трей");
-                ui.label("Ctrl/Alt/Shift/Win + A–Z, цифра или F1–F24, например Ctrl+Alt+U. Занятая комбинация не заменит рабочую.");
+                ui.heading("Варианты использования");
+                ui.label("Ctrl/Alt/Shift/Win + A–Z, цифра или F1–F24, например Ctrl+U или Ctrl+Alt+U. Занятая комбинация не заменит рабочую.");
                 ui.text_edit_singleline(&mut self.edit.hotkey);
+                if let Err(e) = core::parse_hotkey(&self.edit.hotkey) {
+                    ui.colored_label(egui::Color32::LIGHT_RED, format!("{e}"));
+                }
+                ui.checkbox(
+                    &mut self.edit.tray_click_dictates,
+                    "Левый клик в трее начинает / останавливает диктовку",
+                );
+                ui.label("Если выключено, левый клик открывает настройки. Правый клик всегда открывает меню.");
+                ui.checkbox(
+                    &mut self.edit.floating_mic,
+                    "Плавающая кнопка микрофона поверх окон",
+                );
+                ui.label("Клик переключает запись, перетаскивание меняет положение. Поле ввода остаётся активным. Кнопка не равна виджету состояния. Примените кнопкой «Сохранить настройки».");
                 let mut v = self.auto;
                 if ui
                     .checkbox(&mut v, "Открывать Nata в трее при входе в Windows")
@@ -693,8 +852,11 @@ impl App {
                     );
                 });
                 ui.label("По умолчанию виджет выключен. Без закрепления виден только при записи и распознавании. Текст может попасть в трансляцию экрана. Щелчки проходят сквозь виджет. Сохраните настройки или переключите виджет правым кликом в трее.");
-                ui.label("Крестик скрывает настройки. Левый клик по трею открывает окно.");
+                ui.label(
+                    "Крестик скрывает настройки. Для завершения выберите «Выход» в меню трея.",
+                );
             }
+            7 => self.update_tab(ui, ctx),
             _ => {
                 ui.heading("Проверка");
                 if ui.button("Проверить локальные компоненты").clicked()
@@ -744,6 +906,7 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_update(ctx);
         let (saved_backend, saved_polish, saved_widget) = {
             let a = self.active.read().unwrap();
             (a.backend, a.polish, a.widget_enabled)
@@ -776,8 +939,9 @@ impl eframe::App for App {
             "Звук",
             "Чистка и обучение",
             "API-ключи",
-            "Хоткей",
+            "Использование",
             "Проверка",
+            "Обновление",
         ];
         if ctx.screen_rect().width() > 675. {
             egui::SidePanel::left("nav")
@@ -863,6 +1027,17 @@ impl eframe::App for App {
         });
     }
 }
+fn set_start_failed(p: &Paths, state: &State, settings: &Settings) {
+    let v =
+        nata_windows::overview::Summary::new(settings, 0, nata_windows::overview::Outcome::Failed);
+    if v.save(&p.log.with_file_name("last-run.json")).is_err() {
+        log(&p.log, "summary_save_failed");
+    }
+    if let Ok(mut st) = state.lock() {
+        st.last.clear();
+        st.last_meta = v.text();
+    }
+}
 fn work(
     rx: mpsc::Receiver<(Option<Target>, Instant, bool)>,
     tray: Arc<os::Tray>,
@@ -873,7 +1048,14 @@ fn work(
     p: Paths,
     busy: Arc<AtomicBool>,
 ) {
-    let mut rec: Option<(Recorder, Instant, Option<Target>, Settings, queue::Job, bool)> = None;
+    let mut rec: Option<(
+        Recorder,
+        Instant,
+        Option<Target>,
+        Settings,
+        queue::Job,
+        bool,
+    )> = None;
 
     let mut stream_tx: Option<std::sync::mpsc::SyncSender<engine::StreamMsg>> = None;
     let mut live: Option<crate::live_input::LiveInput> = None;
@@ -901,7 +1083,7 @@ fn work(
         };
         if rec.is_none() {
             if let Some((target, mouse)) = pressed {
-                if busy.load(Ordering::Acquire) {
+                if busy.swap(true, Ordering::AcqRel) {
                     continue;
                 }
                 let s = ac.read().unwrap().clone();
@@ -909,6 +1091,8 @@ fn work(
                 let job = match queue::begin(root, &s) {
                     Ok(j) => j,
                     Err(e) => {
+                        busy.store(false, Ordering::Release);
+                        set_start_failed(&p, &state, &s);
                         note(&state, &ctx, e.to_string());
                         continue;
                     }
@@ -954,6 +1138,8 @@ fn work(
                         log(&p.log, "record_start");
                     }
                     Err(e) => {
+                        busy.store(false, Ordering::Release);
+                        set_start_failed(&p, &state, &s);
                         if !job.dir.join("primary.wav").exists() {
                             let _ = job.remove();
                         }
@@ -1051,9 +1237,22 @@ fn work(
                 } else {
                     format!(" Текст сохранён: {}", retained.display())
                 };
+                let outcome = if inserted.is_ok() {
+                    nata_windows::overview::Outcome::Inserted
+                } else {
+                    nata_windows::overview::Outcome::Retained
+                };
+                let summary =
+                    nata_windows::overview::Summary::new(&s, (seconds * 1000.) as u64, outcome);
+                if summary
+                    .save(&p.log.with_file_name("last-run.json"))
+                    .is_err()
+                {
+                    log(&p.log, "summary_save_failed");
+                }
                 let mut st = state.lock().unwrap();
                 st.last = text;
-                st.last_meta = format!("{:?} • запись {seconds:.1} с", s.backend);
+                st.last_meta = summary.text();
                 st.note = format!(
                     "{warn}{}{cleanup}",
                     match inserted {
@@ -1064,6 +1263,22 @@ fn work(
                 log(&p.log, "transcription_ready");
             }
             Err(e) => {
+                let summary = nata_windows::overview::Summary::new(
+                    &s,
+                    (seconds * 1000.) as u64,
+                    nata_windows::overview::Outcome::Failed,
+                );
+                if summary
+                    .save(&p.log.with_file_name("last-run.json"))
+                    .is_err()
+                {
+                    log(&p.log, "summary_save_failed");
+                }
+                {
+                    let mut st = state.lock().unwrap();
+                    st.last.clear();
+                    st.last_meta = summary.text();
+                }
                 note(&state, &ctx, format!("Диктовка: {e:#}"));
                 log(&p.log, "transcription_error");
             }

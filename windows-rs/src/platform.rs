@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::{
+    cell::RefCell,
+    io::Write,
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
     sync::{
@@ -179,6 +181,22 @@ pub fn target() -> Option<Target> {
         if win.is_null() {
             return None;
         }
+        // Explorer's tray and overflow windows are not dictation targets.
+        let mut shell_class = [0u16; 128];
+        let class_len = GetClassNameW(win, shell_class.as_mut_ptr(), shell_class.len() as i32);
+        if class_len > 0
+            && matches!(
+                String::from_utf16_lossy(&shell_class[..class_len as usize]).as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "Progman"
+                    | "WorkerW"
+            )
+        {
+            return None;
+        }
         let mut pid = 0;
         let tid = GetWindowThreadProcessId(win, &mut pid);
         if tid == 0 || pid == GetCurrentProcessId() {
@@ -215,13 +233,15 @@ pub fn start_last_target_tracker() -> Arc<Mutex<Option<Target>>> {
     let initial = target();
     let shared = Arc::new(Mutex::new(initial));
     let out = shared.clone();
-    thread::spawn(move || loop {
-        if let Some(t) = target() {
-            if let Ok(mut g) = out.lock() {
-                *g = Some(t);
+    thread::spawn(move || {
+        loop {
+            if let Some(t) = target() {
+                if let Ok(mut g) = out.lock() {
+                    *g = Some(t);
+                }
             }
+            thread::sleep(Duration::from_millis(100));
         }
-        thread::sleep(Duration::from_millis(100));
     });
     shared
 }
@@ -307,11 +327,13 @@ pub enum TrayEvent {
     MouseToggle,
     Show,
     ToggleWidget,
+    FloatingMoved(i32, i32),
     Quit,
     Notice(String),
 }
 enum Command {
     Tip(String),
+    Usage(bool, bool, Option<i32>, Option<i32>),
     Bind(String, Sender<Result<(), String>>),
     Exit,
 }
@@ -319,6 +341,17 @@ pub struct Tray(Sender<Command>);
 impl Tray {
     pub fn tip(&self, s: &str) {
         let _ = self.0.send(Command::Tip(s.into()));
+    }
+    pub fn set_usage(
+        &self,
+        tray_toggle: bool,
+        floating_enabled: bool,
+        x: Option<i32>,
+        y: Option<i32>,
+    ) {
+        let _ = self
+            .0
+            .send(Command::Usage(tray_toggle, floating_enabled, x, y));
     }
     pub fn bind(&self, s: &str) -> Result<()> {
         let (a, b) = mpsc::channel();
@@ -330,8 +363,62 @@ impl Tray {
         let _ = self.0.send(Command::Exit);
     }
 }
+thread_local! {
+    static TRAY_MESSAGES: RefCell<Vec<(u32, WPARAM, LPARAM, Instant)>> = const { RefCell::new(Vec::new()) };
+    static TASKBAR_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+fn tray_log(msg: &str) {
+    let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir).join("Nata");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("dictate.log"))
+    {
+        // Numeric Shell status/events only, never titles, user text, or credentials.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(f, "{stamp} tray: {msg}");
+    }
+}
 unsafe extern "system" fn wnd(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    // Shell may send callbacks directly with SendMessage; processing only PeekMessage
+    // drops those. Keep native callbacks in the wndproc and drain after DispatchMessage.
+    if m == WM_APP + 10 || m == WM_HOTKEY || TASKBAR_MSG.with(|v| v.get() != 0 && v.get() == m) {
+        TRAY_MESSAGES.with(|q| {
+            if let Ok(mut q) = q.try_borrow_mut() {
+                if q.len() < 128 {
+                    q.push((m, a, b, Instant::now()));
+                }
+            }
+        });
+        return 0;
+    }
     unsafe { DefWindowProcW(w, m, a, b) }
+}
+unsafe fn add_icon(n: &mut NOTIFYICONDATAW) -> Option<bool> {
+    unsafe {
+        if Shell_NotifyIconW(NIM_ADD, n) == 0 {
+            tray_log("NIM_ADD failed");
+            return None;
+        }
+        n.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        let version4 = Shell_NotifyIconW(NIM_SETVERSION, n) != 0;
+        if !version4 {
+            n.Anonymous.uVersion = 0;
+        }
+        tray_log(if version4 {
+            "NIM_ADD + version4"
+        } else {
+            "NIM_ADD legacy"
+        });
+        Some(version4)
+    }
 }
 unsafe fn icon(w: HWND, s: &str, record: bool) -> NOTIFYICONDATAW {
     unsafe {
@@ -339,7 +426,7 @@ unsafe fn icon(w: HWND, s: &str, record: bool) -> NOTIFYICONDATAW {
         n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         n.hWnd = w;
         n.uID = 1;
-        n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+        n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
         n.uCallbackMessage = WM_APP + 10;
         n.hIcon = LoadIconW(
             null_mut(),
@@ -417,11 +504,10 @@ unsafe fn pump(
         }
         let mut tip = String::from("Nata • готова");
         let mut n = icon(w, &tip, false);
-        if Shell_NotifyIconW(NIM_ADD, &n) == 0 {
-            DestroyWindow(w);
-            bail!("Не удалось создать значок уведомлений")
-        }
         let img = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        TASKBAR_MSG.with(|v| v.set(img));
+        let mut version4 = add_icon(&mut n);
+        let mut retry_at = Instant::now() + Duration::from_secs(2);
         let mut id = 1;
         let mut bound = match bind(w, id, &key) {
             Ok(()) => true,
@@ -435,6 +521,12 @@ unsafe fn pump(
         let mut indicator_failed = false;
         let mut widget_enabled = false;
         let mut previous: Option<OverlaySnapshot> = None;
+        let mut tray_toggle = false;
+        let mut floating_enabled = false;
+        let mut floating_pos = None;
+        let mut floating: Option<crate::widget::Floating> = None;
+        let mut floating_failed = false;
+        let mut last_action = None::<(nata_windows::indicator::TrayAction, Instant)>;
         'main: loop {
             if let Some(snap) = overlay() {
                 widget_enabled = snap.0;
@@ -458,6 +550,33 @@ unsafe fn pump(
                     previous = Some(snap);
                 }
             }
+            if version4.is_none() && Instant::now() >= retry_at {
+                version4 = add_icon(&mut n);
+                retry_at = Instant::now() + Duration::from_secs(2);
+            }
+            if floating_enabled && floating.is_none() && !floating_failed {
+                match crate::widget::Floating::new(floating_pos) {
+                    Ok(v) => floating = Some(v),
+                    Err(e) => {
+                        floating_failed = true;
+                        let _ = events.send(TrayEvent::Notice(format!("Кнопка микрофона: {e}")));
+                    }
+                }
+            }
+            if let Some(f) = floating.as_mut() {
+                f.phase(&tip);
+                if let Some(action) = f.poll() {
+                    match action {
+                        crate::widget::FloatingAction::Click => {
+                            let _ = events.send(TrayEvent::MouseToggle);
+                        }
+                        crate::widget::FloatingAction::Moved(x, y) => {
+                            floating_pos = Some((x, y));
+                            let _ = events.send(TrayEvent::FloatingMoved(x, y));
+                        }
+                    }
+                }
+            }
             loop {
                 match rx.try_recv() {
                     Ok(Command::Exit) | Err(mpsc::TryRecvError::Disconnected) => break 'main,
@@ -465,7 +584,27 @@ unsafe fn pump(
                     Ok(Command::Tip(s)) => {
                         tip = s;
                         n = icon(w, &tip, tip.contains("запись"));
-                        Shell_NotifyIconW(NIM_MODIFY, &n);
+                        if version4.is_some() && Shell_NotifyIconW(NIM_MODIFY, &n) == 0 {
+                            version4 = None;
+                            retry_at = Instant::now() + Duration::from_secs(2);
+                        }
+                    }
+                    Ok(Command::Usage(t, e, x, y)) => {
+                        tray_toggle = t;
+                        if floating_enabled != e {
+                            floating_failed = false;
+                        }
+                        floating_enabled = e;
+                        let pos = x.zip(y);
+                        if pos != floating_pos {
+                            floating_pos = pos;
+                            if let Some(f) = floating.as_mut() {
+                                f.reposition(pos);
+                            }
+                        }
+                        if !e {
+                            floating.take();
+                        }
                     }
                     Ok(Command::Bind(new, reply)) => {
                         if new.eq_ignore_ascii_case(&key) && bound {
@@ -488,64 +627,103 @@ unsafe fn pump(
             }
             let mut msg: MSG = zeroed();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                if msg.message == WM_HOTKEY && msg.wParam == id as usize {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let pending = TRAY_MESSAGES.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            for (message, wp, lp, at) in pending {
+                use nata_windows::indicator::{TrayAction, tray_action};
+                if message == WM_HOTKEY && wp == id as usize {
                     let _ = events.send(TrayEvent::Toggle(target(), Instant::now()));
-                } else if img != 0 && msg.message == img {
-                    Shell_NotifyIconW(NIM_ADD, &n);
-                } else if msg.message == WM_APP + 10 {
-                    match msg.lParam as u32 {
-                        WM_LBUTTONUP => {
-                            let _ = events.send(TrayEvent::Show);
+                } else if img != 0 && message == img {
+                    tray_log("TaskbarCreated");
+                    version4 = add_icon(&mut n);
+                    retry_at = Instant::now() + Duration::from_secs(2);
+                } else if message == WM_APP + 10 {
+                    let Some(v4) = version4 else { continue };
+                    let Some(action) = tray_action(v4, wp, lp) else {
+                        continue;
+                    };
+                    tray_log(&format!("callback {:#x}", lp as u32));
+                    if last_action.is_some_and(|(old, previous)| {
+                        old == action
+                            && at.saturating_duration_since(previous) < Duration::from_millis(220)
+                    }) {
+                        continue;
+                    }
+                    last_action = Some((action, at));
+                    match action {
+                        TrayAction::Select => {
+                            let _ = events.send(if tray_toggle {
+                                TrayEvent::MouseToggle
+                            } else {
+                                TrayEvent::Show
+                            });
                         }
-                        WM_RBUTTONUP => {
+                        TrayAction::Menu => {
                             let menu = CreatePopupMenu();
-                            if !menu.is_null() {
-                                AppendMenuW(
-                                    menu,
-                                    MF_STRING,
-                                    4,
-                                    wide("Начать / остановить диктовку").as_ptr(),
-                                );
-                                AppendMenuW(menu, MF_STRING, 1, wide("Настройки Nata").as_ptr());
-                                AppendMenuW(
-                                    menu,
-                                    MF_STRING | if widget_enabled { MF_CHECKED } else { 0 },
-                                    3,
-                                    wide("Показывать виджет").as_ptr(),
-                                );
-                                AppendMenuW(menu, MF_STRING, 2, wide("Выход").as_ptr());
-                                let mut p: POINT = zeroed();
+                            if menu.is_null() {
+                                continue;
+                            }
+                            AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                4,
+                                wide("Начать / остановить диктовку").as_ptr(),
+                            );
+                            AppendMenuW(menu, MF_STRING, 1, wide("Настройки Nata").as_ptr());
+                            AppendMenuW(
+                                menu,
+                                MF_STRING | if widget_enabled { MF_CHECKED } else { 0 },
+                                3,
+                                wide("Показывать виджет").as_ptr(),
+                            );
+                            AppendMenuW(menu, MF_STRING, 2, wide("Выход").as_ptr());
+                            let mut p: POINT = zeroed();
+                            if v4 && lp as u32 & 0xffff == WM_CONTEXTMENU {
+                                p.x = wp as u16 as i16 as i32;
+                                p.y = (wp >> 16) as u16 as i16 as i32;
+                            } else {
                                 GetCursorPos(&mut p);
-                                SetForegroundWindow(w);
-                                let opt = TrackPopupMenu(
-                                    menu,
-                                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                    p.x,
-                                    p.y,
-                                    0,
-                                    w,
-                                    null(),
-                                );
-                                DestroyMenu(menu);
-                                if opt == 4 {
+                            }
+                            let before = GetForegroundWindow();
+                            SetForegroundWindow(w);
+                            let opt = TrackPopupMenu(
+                                menu,
+                                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                p.x,
+                                p.y,
+                                0,
+                                w,
+                                null(),
+                            );
+                            PostMessageW(w, WM_NULL, 0, 0);
+                            DestroyMenu(menu);
+                            if opt != 1
+                                && GetForegroundWindow() == w
+                                && !before.is_null()
+                                && IsWindow(before) != 0
+                            {
+                                SetForegroundWindow(before);
+                            }
+                            tray_log(&format!("menu result {opt}"));
+                            match opt {
+                                4 => {
                                     let _ = events.send(TrayEvent::MouseToggle);
                                 }
-                                if opt == 1 {
+                                1 => {
                                     let _ = events.send(TrayEvent::Show);
                                 }
-                                if opt == 3 {
+                                3 => {
                                     let _ = events.send(TrayEvent::ToggleWidget);
                                 }
-                                if opt == 2 {
+                                2 => {
                                     let _ = events.send(TrayEvent::Quit);
                                 }
+                                _ => {}
                             }
                         }
-                        _ => {}
                     }
-                } else {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
                 }
             }
             // Wake on messages immediately; config changes wait at most 50 ms.

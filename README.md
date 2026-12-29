@@ -4,7 +4,7 @@
 
 Ветка **`no-translate`** — актуальная версия без перевода и без «эмоциональных» режимов: распознанный русский текст вставляется как есть. В `master` лежит старая версия с переводом/эмодзи.
 
-**Windows-порт:** ветка [`windows-port`](https://github.com/PHONE1X/nata/tree/windows-port) — нативный Rust-проект `windows-rs/` (egui, WASAPI, трей, Ctrl+Alt+U, встроенный TinyASR, Windows Credential Manager). Кнопка микрофона мышью внизу окна и пункт в меню трея — горячую клавишу можно не нажимать. **Скачать установщик без терминала:** [Nata-Windows-Setup-0.1.1.exe](https://github.com/PHONE1X/nata/releases/latest/download/Nata-Windows-Setup-0.1.1.exe) — запустить, «Далее → Установить», затем в окне Nata нажать одну кнопку установки компонентов. Исходники и сборка: `windows-rs/README.md` ветки `windows-port`.
+**Windows-порт:** ветка [`windows-port`](https://github.com/PHONE1X/nata/tree/windows-port) — нативный Rust-проект `windows-rs/` (egui, WASAPI, трей, Ctrl+Alt+U, встроенный TinyASR, Windows Credential Manager). Обзор с автонастройкой и одной кнопкой локальной установки, исправленный трей, вкладки «Использование» (хоткей, клик по трею, плавающая кнопка микрофона) и «Обновление» прямо из GitHub. **Скачать установщик без терминала:** [Nata-Windows-Setup-0.2.0.exe](https://github.com/PHONE1X/nata/releases/latest/download/Nata-Windows-Setup-0.2.0.exe) — запустить, «Далее → Установить», затем в окне Nata нажать одну кнопку установки компонентов. Исходники и сборка: `windows-rs/README.md` ветки `windows-port`.
 
 ---
 

@@ -269,3 +269,248 @@ impl Drop for Widget {
         }
     }
 }
+
+/// Separate non-activating microphone button, not the click-through status overlay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MicPhase {
+    Ready,
+    Recording,
+    Processing,
+}
+struct MicData {
+    phase: MicPhase,
+    drag: Option<(POINT, RECT, bool)>,
+    released: bool,
+}
+pub enum FloatingAction {
+    Click,
+    Moved(i32, i32),
+}
+const MIC_W: i32 = 146;
+const MIC_H: i32 = 42;
+unsafe extern "system" fn mic_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MicData;
+        match msg {
+            WM_NCCREATE => {
+                let cs = &*(lp as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                return 1;
+            }
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_ERASEBKGND => return 1,
+            WM_LBUTTONDOWN => {
+                let mut point: POINT = zeroed();
+                let mut rect: RECT = zeroed();
+                if GetCursorPos(&mut point) != 0 && GetWindowRect(hwnd, &mut rect) != 0 {
+                    if let Some(d) = data.as_mut() {
+                        d.drag = Some((point, rect, false));
+                        d.released = false;
+                    }
+                }
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                if let Some(d) = data.as_mut() {
+                    d.released = true;
+                }
+                return 0;
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                if !dc.is_null() {
+                    let mut area: RECT = zeroed();
+                    GetClientRect(hwnd, &mut area);
+                    let phase = data.as_ref().map(|d| d.phase).unwrap_or(MicPhase::Ready);
+                    let (bg, title) = match phase {
+                        MicPhase::Ready => (0x00242120, "● Микрофон"),
+                        MicPhase::Recording => (0x00263092, "■ Стоп"),
+                        MicPhase::Processing => (0x00605032, "… Распознавание"),
+                    };
+                    let brush = CreateSolidBrush(bg);
+                    if !brush.is_null() {
+                        FillRect(dc, &area, brush);
+                        DeleteObject(brush);
+                    }
+                    let font = GetStockObject(DEFAULT_GUI_FONT);
+                    let old = SelectObject(dc, font);
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    SetTextColor(dc, 0x00ffffff);
+                    DrawTextW(
+                        dc,
+                        wide(title).as_ptr(),
+                        -1,
+                        &mut area,
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                    if !old.is_null() {
+                        SelectObject(dc, old);
+                    }
+                }
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+pub struct Floating {
+    hwnd: HWND,
+    data: *mut MicData,
+    _same_thread: PhantomData<Rc<()>>,
+}
+impl Floating {
+    pub fn new(pos: Option<(i32, i32)>) -> Result<Self, String> {
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = wide("NataMicNonActivatingV1");
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(mic_proc);
+            wc.lpszClassName = class.as_ptr();
+            wc.hInstance = instance;
+            if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let data = Box::into_raw(Box::new(MicData {
+                phase: MicPhase::Ready,
+                drag: None,
+                released: false,
+            }));
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                class.as_ptr(),
+                wide("Nata: микрофон").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                MIC_W,
+                MIC_H,
+                null_mut(),
+                null_mut(),
+                instance,
+                data.cast(),
+            );
+            if hwnd.is_null() {
+                drop(Box::from_raw(data));
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let mut this = Self {
+                hwnd,
+                data,
+                _same_thread: PhantomData,
+            };
+            if SetLayeredWindowAttributes(hwnd, 0, 244, LWA_ALPHA) == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            this.reposition(pos);
+            Ok(this)
+        }
+    }
+    fn place(&self, x: i32, y: i32) {
+        unsafe {
+            let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(m, &mut info) == 0 {
+                return;
+            }
+            let r = info.rcWork;
+            let (x, y) = nata_windows::indicator::clamp_position(
+                x,
+                y,
+                MIC_W,
+                MIC_H,
+                [r.left, r.top, r.right, r.bottom],
+            );
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                MIC_W,
+                MIC_H,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    pub fn reposition(&mut self, pos: Option<(i32, i32)>) {
+        let default = unsafe {
+            let m = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(m, &mut info) == 0 {
+                (24, 24)
+            } else {
+                (
+                    info.rcWork.right - MIC_W - 24,
+                    info.rcWork.bottom - MIC_H - 24,
+                )
+            }
+        };
+        let (x, y) = pos.unwrap_or(default);
+        self.place(x, y);
+    }
+    pub fn phase(&mut self, tip: &str) {
+        let phase = if tip.contains("запись") {
+            MicPhase::Recording
+        } else if tip.contains("распознавание") {
+            MicPhase::Processing
+        } else {
+            MicPhase::Ready
+        };
+        unsafe {
+            if (*self.data).phase != phase {
+                (*self.data).phase = phase;
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+    /// Poll global mouse release while dragging; background windows do not own
+    /// reliable capture across other apps. No SetFocus or foreground activation.
+    pub fn poll(&mut self) -> Option<FloatingAction> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        unsafe {
+            let (initial, rect, mut moved) = (*self.data).drag?;
+            let mut now: POINT = zeroed();
+            if GetCursorPos(&mut now) == 0 {
+                return None;
+            }
+            let dx = now.x.saturating_sub(initial.x);
+            let dy = now.y.saturating_sub(initial.y);
+            moved |= dx.unsigned_abs() > 4 || dy.unsigned_abs() > 4;
+            if moved {
+                self.place(rect.left.saturating_add(dx), rect.top.saturating_add(dy));
+            }
+            let released = (*self.data).released || GetAsyncKeyState(VK_LBUTTON as i32) >= 0;
+            if !released {
+                (*self.data).drag = Some((initial, rect, moved));
+                return None;
+            }
+            (*self.data).drag = None;
+            (*self.data).released = false;
+            if moved {
+                let mut r: RECT = zeroed();
+                if GetWindowRect(self.hwnd, &mut r) != 0 {
+                    return Some(FloatingAction::Moved(r.left, r.top));
+                }
+            } else if (*self.data).phase != MicPhase::Processing {
+                return Some(FloatingAction::Click);
+            }
+            None
+        }
+    }
+}
+impl Drop for Floating {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(self.hwnd);
+            drop(Box::from_raw(self.data));
+        }
+    }
+}

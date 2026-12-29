@@ -39,6 +39,11 @@ pub struct Settings {
     pub streaming: bool,
     pub widget_enabled: bool,
     pub widget_pinned: bool,
+    /// Opt-in: use the tray icon as a microphone rather than opening settings.
+    pub tray_click_dictates: bool,
+    pub floating_mic: bool,
+    /// Screen coordinates in virtual-desktop pixels; negative monitors are valid.
+    pub floating_position: Option<[i32; 2]>,
     pub fallback_device: String,
     pub chunk_seconds: u32,
     pub whisper_cli: String,
@@ -69,6 +74,9 @@ impl Default for Settings {
             streaming: false,
             widget_enabled: false,
             widget_pinned: false,
+            tray_click_dictates: false,
+            floating_mic: false,
+            floating_position: None,
             fallback_device: String::new(),
             chunk_seconds: 30,
             whisper_cli: String::new(),
@@ -356,6 +364,7 @@ mod tests {
         assert_eq!(s.device, "legacy-mic");
         assert_eq!(s.hotkey, "Ctrl+Shift+F8");
         assert!(!s.streaming && !s.widget_enabled && !s.widget_pinned);
+        assert!(!s.floating_mic && !s.tray_click_dictates && s.floating_position.is_none());
         assert!(!s.learn.enabled && !s.learn.auto_switch && !s.whisper_fallback);
         assert_eq!(s.backend, Backend::TinyAsr);
         assert_eq!(fs::read(&p).unwrap(), legacy);
@@ -385,6 +394,20 @@ mod tests {
         ] {
             assert!(json.get(key).is_none());
         }
+    }
+    #[test]
+    fn usage_position_roundtrip_on_negative_monitor() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.json");
+        let s = Settings {
+            floating_position: Some([-1800, 152]),
+            floating_mic: true,
+            tray_click_dictates: true,
+            hotkey: "Ctrl+U".into(),
+            ..Settings::default()
+        };
+        s.save(&p).unwrap();
+        assert_eq!(Settings::load(&p).unwrap(), s);
     }
     #[test]
     fn keys() {

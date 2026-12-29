@@ -67,6 +67,15 @@ pub fn ready(dir: &Path) -> bool {
         .chain(WIN_FILES.iter())
         .all(|(n, l, _)| fs::metadata(dir.join(n)).is_ok_and(|m| m.is_file() && m.len() == *l))
 }
+pub(crate) fn manifest() -> impl Iterator<Item = (&'static str, u64, &'static str)> {
+    FILES.into_iter().chain(WIN_FILES)
+}
+pub fn verified(dir: &Path) -> bool {
+    FILES
+        .into_iter()
+        .chain(WIN_FILES)
+        .all(|file| valid(dir, file))
+}
 pub fn install(dir: &Path, progress: impl Fn(&str)) -> Result<()> {
     fs::create_dir_all(dir)?;
     let client = reqwest::blocking::Client::builder()

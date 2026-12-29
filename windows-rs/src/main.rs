@@ -4,11 +4,11 @@ mod desktop;
 #[cfg(windows)]
 mod live_input;
 #[cfg(windows)]
-mod uia;
-#[cfg(windows)]
 mod platform;
 #[cfg(windows)]
 mod recorder;
+#[cfg(windows)]
+mod uia;
 #[cfg(windows)]
 mod widget;
 
@@ -141,6 +141,10 @@ fn run_cli(mode: Mode) -> anyhow::Result<()> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = nata_windows::update_apply::maybe_run_helper() {
+        std::process::exit(code);
+    }
     let mode = cli::parse(std::env::args_os().skip(1));
     if matches!(mode, Ok(Mode::Gui | Mode::Tray)) {
         #[cfg(windows)]

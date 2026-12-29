@@ -3,7 +3,7 @@
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-!define VERSION "0.1.1"
+!define VERSION "0.2.0"
 !endif
 !ifndef ROOT
 !define ROOT ".."

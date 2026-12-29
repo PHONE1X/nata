@@ -46,7 +46,6 @@ mod tests {
         assert_eq!(mic_button("Идёт запись"), ("■ Остановить и вставить", true));
         assert_eq!(mic_button("Распознавание"), ("… Распознавание", false));
     }
-    use super::*;
     #[test]
     fn default_off_never_shows_text() {
         assert_eq!(
@@ -72,5 +71,70 @@ mod tests {
             snapshot(true, false, "Идёт запись", &"ы".repeat(181)),
             (true, true, "● Запись", "ы".repeat(180))
         );
+    }
+}
+
+/// The notification icon version 4 packs its id in HIWORD(lParam);
+/// legacy notifications instead put the id in wParam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    Select,
+    Menu,
+}
+pub fn tray_action(version4: bool, wparam: usize, lparam: isize) -> Option<TrayAction> {
+    let v = lparam as u32;
+    let (id, notification) = if version4 {
+        (v >> 16, v & 0xffff)
+    } else {
+        (wparam as u32, v)
+    };
+    if id != 1 {
+        return None;
+    }
+    match notification {
+        0x0202 | 0x0400 | 0x0401 => Some(TrayAction::Select),
+        0x0205 | 0x007b => Some(TrayAction::Menu),
+        _ => None,
+    }
+}
+pub fn clamp_position(x: i32, y: i32, width: i32, height: i32, area: [i32; 4]) -> (i32, i32) {
+    let [l, t, r, b] = area;
+    (
+        x.clamp(l, r.saturating_sub(width).max(l)),
+        y.clamp(t, b.saturating_sub(height).max(t)),
+    )
+}
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    #[test]
+    fn decode_v4_and_legacy() {
+        assert_eq!(
+            tray_action(true, 0, (1 << 16) | 0x400),
+            Some(TrayAction::Select)
+        );
+        assert_eq!(
+            tray_action(true, 0, (1 << 16) | 0x7b),
+            Some(TrayAction::Menu)
+        );
+        assert_eq!(tray_action(true, 0, (2 << 16) | 0x400), None);
+        assert_eq!(tray_action(false, 1, 0x202), Some(TrayAction::Select));
+        assert_eq!(tray_action(false, 1, 0x205), Some(TrayAction::Menu));
+        assert_eq!(tray_action(false, 2, 0x202), None);
+    }
+    #[test]
+    fn clamp_negative_monitor_and_small_work_area() {
+        assert_eq!(
+            clamp_position(-2050, 2000, 110, 42, [-1920, 0, 0, 1040]),
+            (-1920, 998)
+        );
+        assert_eq!(
+            clamp_position(300, 300, 110, 42, [10, 20, 50, 45]),
+            (10, 20)
+        );
+    }
+    #[test]
+    fn two_key_hotkey() {
+        assert_eq!(crate::core::parse_hotkey("Ctrl+U").unwrap(), (2, 85));
     }
 }
