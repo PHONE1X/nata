@@ -79,6 +79,10 @@ pub fn run() -> Result<()> {
     let _instance = os::Instance::new()?;
     let p = Paths::new()?;
     let settings = Settings::load(&p.config)?;
+    // Захватываем последнее внешнее окно ещё до показа окна Nata: кнопка
+    // микрофона мышью должна вставлять текст туда, где пользователь был до
+    // клика, а не в само окно настроек.
+    let last_target = os::start_last_target_tracker();
     let hide = env::args().skip(1).any(|s| s == "--tray");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -91,7 +95,7 @@ pub fn run() -> Result<()> {
     eframe::run_native(
         "Nata · Диктовка",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, p, settings)?))),
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, p, settings, last_target)?))),
     )
     .map_err(|e| anyhow!("{e}"))
 }
@@ -117,6 +121,7 @@ struct App {
     learning: Arc<AtomicBool>,
     suggestions: Arc<Mutex<Option<String>>>,
     busy: Arc<AtomicBool>,
+    toggle_tx: mpsc::Sender<TrayEvent>,
     history: String,
     jobs: Vec<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
@@ -136,7 +141,12 @@ impl Drop for App {
     }
 }
 impl App {
-    fn new(ctx: &egui::Context, p: Paths, s: Settings) -> Result<Self> {
+    fn new(
+        ctx: &egui::Context,
+        p: Paths,
+        s: Settings,
+        last_target: Arc<Mutex<Option<Target>>>,
+    ) -> Result<Self> {
         ctx.set_visuals(egui::Visuals::dark());
         let (active, state) = (
             Arc::new(RwLock::new(s.clone())),
@@ -146,6 +156,7 @@ impl App {
             })),
         );
         let (tx, rx) = mpsc::channel();
+        let toggle_tx = tx.clone();
         let (vs, vc) = (state.clone(), active.clone());
         let tray = Arc::new(os::tray(s.hotkey.clone(), tx, move || {
             // Never delay WM_HOTKEY while another thread saves settings.
@@ -179,6 +190,7 @@ impl App {
         let busy_events = busy.clone();
         let overlay_config = active.clone();
         let overlay_path = p.config.clone();
+        let last_for_toggle = last_target.clone();
         thread::spawn(move || {
             while let Ok(ev) = rx.recv() {
                 match ev {
@@ -186,7 +198,17 @@ impl App {
                         if !busy_events.load(Ordering::Acquire)
                             || st.lock().unwrap().phase == "Идёт запись"
                         {
-                            let _ = rt.send((t, at));
+                            let _ = rt.send((t, at, false));
+                        }
+                    }
+                    TrayEvent::MouseToggle => {
+                        let t = os::target().or_else(|| {
+                            last_for_toggle.lock().ok().and_then(|g| *g)
+                        });
+                        if !busy_events.load(Ordering::Acquire)
+                            || st.lock().unwrap().phase == "Идёт запись"
+                        {
+                            let _ = rt.send((t, Instant::now(), true));
                         }
                     }
                     TrayEvent::Notice(s) => note(&st, &ct, s),
@@ -253,6 +275,7 @@ impl App {
             learning: Arc::new(AtomicBool::new(false)),
             suggestions: Arc::new(Mutex::new(None)),
             busy,
+            toggle_tx,
             history: String::new(),
         })
     }
@@ -318,7 +341,7 @@ impl App {
         match self.tab {
             0 => {
                 ui.heading("Обзор");
-                ui.label("Откройте поле ввода в другом приложении. Нажмите хоткей, надиктуйте, нажмите ещё раз.");
+                ui.label("Откройте поле ввода в другом приложении. Нажмите хоткей, надиктуйте, нажмите ещё раз. Или мышью: большая кнопка микрофона внизу окна — после клика фокус вернётся в предыдущее окно.");
                 let st = self.state.lock().unwrap();
                 ui.strong(format!(
                     "{}    •    {}",
@@ -780,6 +803,43 @@ impl eframe::App for App {
             });
         }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let phase = self.state.lock().unwrap().phase.clone();
+                let (label, can_click) = nata_windows::indicator::mic_button(&phase);
+                let recording = phase == "Идёт запись";
+                let fill = if recording {
+                    egui::Color32::from_rgb(150, 48, 48)
+                } else {
+                    egui::Color32::from_rgb(40, 105, 78)
+                };
+                let enabled = can_click && !self.installing.load(Ordering::Acquire);
+                let button = egui::Button::new(
+                    egui::RichText::new(label)
+                        .size(18.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(fill)
+                .min_size(egui::vec2(250.0, 42.0));
+                if ui
+                    .add_enabled(enabled, button)
+                    .on_hover_text(
+                        "Мышь: начать или остановить диктовку. Фокус вернётся в предыдущее внешнее окно.",
+                    )
+                    .clicked()
+                {
+                    let _ = self.toggle_tx.send(TrayEvent::MouseToggle);
+                }
+                ui.label(if recording {
+                    "Идёт запись — нажмите ещё раз, чтобы остановить."
+                } else if phase == "Распознавание" {
+                    "Распознавание…"
+                } else {
+                    "Можно мышью: без трёх клавиш. Хоткей тоже работает."
+                });
+            });
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
@@ -804,7 +864,7 @@ impl eframe::App for App {
     }
 }
 fn work(
-    rx: mpsc::Receiver<(Option<Target>, Instant)>,
+    rx: mpsc::Receiver<(Option<Target>, Instant, bool)>,
     tray: Arc<os::Tray>,
     state: State,
     ctx: egui::Context,
@@ -813,7 +873,7 @@ fn work(
     p: Paths,
     busy: Arc<AtomicBool>,
 ) {
-    let mut rec: Option<(Recorder, Instant, Option<Target>, Settings, queue::Job)> = None;
+    let mut rec: Option<(Recorder, Instant, Option<Target>, Settings, queue::Job, bool)> = None;
 
     let mut stream_tx: Option<std::sync::mpsc::SyncSender<engine::StreamMsg>> = None;
     let mut live: Option<crate::live_input::LiveInput> = None;
@@ -828,19 +888,19 @@ fn work(
         let pressed = match ev {
             // Do not discard a real STOP just because the provider was slow.
             // A stale event from before this session may never stop the next one.
-            Ok((t, at))
+            Ok((t, at, mouse))
                 if rec.as_ref().map_or_else(
                     || at.elapsed() < Duration::from_secs(1),
-                    |(_, start, _, _, _)| at >= *start,
+                    |(_, start, _, _, _, _)| at >= *start,
                 ) =>
             {
-                Some(t)
+                Some((t, mouse))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             _ => None,
         };
         if rec.is_none() {
-            if let Some(target) = pressed {
+            if let Some((target, mouse)) = pressed {
                 if busy.load(Ordering::Acquire) {
                     continue;
                 }
@@ -858,9 +918,20 @@ fn work(
                         if let Some(w) = r.warning() {
                             note(&state, &ctx, w.to_owned())
                         }
-                        rec = Some((r, Instant::now(), target, s.clone(), job));
+                        rec = Some((r, Instant::now(), target, s.clone(), job, mouse));
                         state.lock().unwrap().phase = "Идёт запись".into();
                         state.lock().unwrap().stream_text.clear();
+                        // Кнопка мыши в окне Nata: возвращаем фокус в целевое
+                        // окно сразу после старта (и до LiveInput::new, чтобы
+                        // стриминг смог захватить поле). Горячий хоткей сюда
+                        // не попадает — там фокус уже в целевом поле.
+                        if mouse {
+                            if let Some(tgt) = target {
+                                if !os::focus_target(tgt) {
+                                    log(&p.log, "mouse_focus_restore_failed");
+                                }
+                            }
+                        }
                         if s.streaming && s.backend == Backend::TinyAsr {
                             // Audio is already on disk while querying accessibility providers.
                             live = Some(crate::live_input::LiveInput::new(target));
@@ -893,7 +964,7 @@ fn work(
             continue;
         }
         if pressed.is_none() {
-            if let (Some(tx), Some((r, _, _, _, _))) = (stream_tx.as_ref(), rec.as_mut()) {
+            if let (Some(tx), Some((r, _, _, _, _, _))) = (stream_tx.as_ref(), rec.as_mut()) {
                 let chunk = r.drain_live(4000);
                 if !chunk.is_empty() {
                     let _ = tx.try_send(engine::StreamMsg::Audio(chunk));
@@ -942,12 +1013,19 @@ fn work(
         inbox.take();
         desired = None;
         busy.store(true, Ordering::Release);
-        let (r, start, t, s, job) = rec.take().unwrap();
+        let (r, start, t, s, job, mouse) = rec.take().unwrap();
         let seconds = start.elapsed().as_secs_f32();
         tray.tip("Nata • распознавание");
         state.lock().unwrap().phase = "Распознавание".into();
         ctx.request_repaint();
         state.lock().unwrap().stream_text.clear();
+        if mouse {
+            if let Some(tgt) = t {
+                if !os::focus_target(tgt) {
+                    log(&p.log, "mouse_focus_restore_failed");
+                }
+            }
+        }
         let audio = r.finish();
         let mut current_input = live.take();
         let r = (|| -> Result<(String, String)> {

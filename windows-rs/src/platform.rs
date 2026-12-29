@@ -2,7 +2,10 @@ use anyhow::{Context, Result, bail};
 use std::{
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -205,6 +208,48 @@ pub fn target() -> Option<Target> {
         })
     }
 }
+/// Запоминает последнее внешнее активное окно (не Nata). Нужно кнопке
+/// микрофона в окне настроек и меню трея: сам клик делает активной Nata, а
+/// диктовать нужно в окно, которое было на переднем плане до клика.
+pub fn start_last_target_tracker() -> Arc<Mutex<Option<Target>>> {
+    let initial = target();
+    let shared = Arc::new(Mutex::new(initial));
+    let out = shared.clone();
+    thread::spawn(move || loop {
+        if let Some(t) = target() {
+            if let Ok(mut g) = out.lock() {
+                *g = Some(t);
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    });
+    shared
+}
+
+/// Возвращает фокус в сохранённое целевое окно после клика мышью по Nata.
+/// Только для явного mouse-переключения; горячая клавиша по-прежнему не
+/// переключает окна. true — окно активно и фокус восстановлен.
+pub fn focus_target(t: Target) -> bool {
+    unsafe {
+        let w = t.win as HWND;
+        if IsWindow(w) == 0 {
+            return false;
+        }
+        if IsIconic(w) != 0 {
+            ShowWindow(w, SW_RESTORE);
+        }
+        SetForegroundWindow(w);
+    }
+    let until = Instant::now() + Duration::from_millis(900);
+    while Instant::now() < until {
+        if target() == Some(t) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    target() == Some(t)
+}
+
 pub fn type_text(expected: Option<Target>, text: &str) -> Result<()> {
     let t = expected.context("Исходное поле недоступно; текст остался в «Обзоре»")?;
     let until = Instant::now() + Duration::from_secs(2);
@@ -257,6 +302,9 @@ pub fn type_text(expected: Option<Target>, text: &str) -> Result<()> {
 }
 pub enum TrayEvent {
     Toggle(Option<Target>, Instant),
+    /// Кнопка микрофона мышью: цель ищется как текущее внешнее окно или
+    /// последнее внешнее окно до фокуса Nata.
+    MouseToggle,
     Show,
     ToggleWidget,
     Quit,
@@ -452,6 +500,12 @@ unsafe fn pump(
                         WM_RBUTTONUP => {
                             let menu = CreatePopupMenu();
                             if !menu.is_null() {
+                                AppendMenuW(
+                                    menu,
+                                    MF_STRING,
+                                    4,
+                                    wide("Начать / остановить диктовку").as_ptr(),
+                                );
                                 AppendMenuW(menu, MF_STRING, 1, wide("Настройки Nata").as_ptr());
                                 AppendMenuW(
                                     menu,
@@ -473,6 +527,9 @@ unsafe fn pump(
                                     null(),
                                 );
                                 DestroyMenu(menu);
+                                if opt == 4 {
+                                    let _ = events.send(TrayEvent::MouseToggle);
+                                }
                                 if opt == 1 {
                                     let _ = events.send(TrayEvent::Show);
                                 }
