@@ -322,6 +322,26 @@ fn hotkey() -> gtk::Box {
         &g,
         "Не используется --force. Уже занятое сочетание GUI не перехватывает.",
     );
+    let g = ui::group(&page, "Кнопка микрофона в баре Quickshell (опционально)");
+    ui::note(
+        &g,
+        "По умолчанию индикатор в баре появляется только во время записи/обработки — как раньше. Включите, чтобы кнопка микрофона была видна в баре всегда: диктовку можно запускать и останавливать мышью без горячей клавиши, клик по бару не забирает фокус у целевого окна.",
+    );
+    let on = config::get("QS_BAR_MIC", "off");
+    let cb = gtk::CheckButton::with_label("Всегда показывать кнопку микрофона в баре");
+    cb.set_active(matches!(on.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes"));
+    g.append(&cb);
+    let out = ui::output(&g);
+    let btn = ui::action(&g, "Сохранить настройку кнопки бара");
+    let cbc = cb.clone();
+    let out_a = out.clone();
+    btn.connect_clicked(move |b| {
+        let val = if cbc.is_active() { "on" } else { "off" };
+        let out_b = out_a.clone();
+        ui::job(b, &out_b, move || {
+            ui::save(vec![("QS_BAR_MIC".into(), val.into())])
+        });
+    });
     page
 }
 fn checks() -> gtk::Box {
