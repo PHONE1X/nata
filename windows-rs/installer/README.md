@@ -14,15 +14,15 @@
 На Windows (Rust MSVC + NSIS 3.x):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 0.1.0
+powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 0.1.1
 ```
 
-Готовый файл появится в `installer\dist\Nata-Windows-Setup-0.1.0.exe`.
+Готовый файл появится в `installer\dist\Nata-Windows-Setup-0.1.1.exe`.
 
 Кросс-сборка на Linux (rustup target `x86_64-pc-windows-msvc`, `cargo-xwin`, `wine` и NSIS 3.x):
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo xwin build --release --locked --target x86_64-pc-windows-msvc
-wine makensis.exe /DVERSION=0.1.0 /DROOT=... /DBIN=...\\target\\x86_64-pc-windows-msvc\\release /DOUTDIR=... installer/installer.nsi
+wine makensis.exe /DVERSION=0.1.1 /DROOT=... /DBIN=...\\target\\x86_64-pc-windows-msvc\\release /DOUTDIR=... installer/installer.nsi
 ```
