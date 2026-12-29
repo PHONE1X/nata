@@ -11,8 +11,9 @@ PanelWindow {
     readonly property bool recording: dictation.active === true
     readonly property int queued: (dictation.pending ?? 0) + (dictation.ready ?? 0)
     readonly property bool working: dictation.processing === true || (dictation.pending ?? 0) > 0
-    // Кнопка микрофона видна всегда: мышь — доступная альтернатива хоткею.
-    readonly property bool shouldShow: true
+    // Постоянная кнопка микрофона — опция QS_BAR_MIC=on; по умолчанию как раньше.
+    property bool mouseBar: false
+    readonly property bool shouldShow: recording || queued > 0 || working || mouseBar
     property real nowEpoch: Date.now() / 1000
     readonly property int elapsedSeconds: recording ? Math.max(0, Math.floor(nowEpoch - (dictation.startedAt ?? 0))) : 0
 
@@ -34,7 +35,18 @@ PanelWindow {
     implicitHeight: 32
     exclusiveZone: 0
     color: "transparent"
-    visible: true
+    visible: shouldShow
+
+    FileView {
+        path: Quickshell.env("HOME") + "/.config/whisper-dictate/dictate.conf"
+        watchChanges: true
+        onFileChanged: this.reload()
+        onLoaded: {
+            const m = this.text().match(/^\s*QS_BAR_MIC\s*=\s*(on|true|1|yes)\s*$/im);
+            root.mouseBar = !!m;
+        }
+        onLoadFailed: root.mouseBar = false
+    }
 
     FileView {
         path: Quickshell.env("HOME") + "/.local/state/quickshell/states.json"

@@ -5,6 +5,7 @@ import qs.modules.common.widgets
 import QtQuick
 import QtQuick.Layouts
 import Quickshell
+import Quickshell.Io
 
 MouseArea {
     id: dictateRoot
@@ -13,10 +14,11 @@ MouseArea {
     readonly property bool recording: dictation.active
     readonly property int queued: dictation.pending + dictation.ready
     readonly property bool working: dictation.pending > 0 || dictation.processing
-    // 29.12.2026: кнопка микрофона всегда видна в баре — мышью можно
-    // запускать и останавливать диктовку без горячей клавиши. Клик по бару
-    // (layer-shell) не забирает фокус у целевого окна.
-    readonly property bool shouldShow: true
+    // 29.12.2026: постоянная кнопка микрофона в баре — опция (QS_BAR_MIC=on).
+    // По умолчанию поведение как раньше: индикатор только во время записи/
+    // обработки. Клик по бару (layer-shell) не забирает фокус у цели.
+    property bool mouseBar: false
+    readonly property bool shouldShow: recording || queued > 0 || working || mouseBar
     property int nowEpoch: Date.now() / 1000
     readonly property int elapsedSeconds: recording ? Math.max(0, nowEpoch - dictation.startedAt) : 0
     readonly property color colText: Appearance.colors.colOnLayer0
@@ -32,6 +34,17 @@ MouseArea {
     acceptedButtons: Qt.LeftButton | Qt.RightButton
     implicitWidth: contentRow.implicitWidth + 16
     implicitHeight: 30
+
+    FileView {
+        path: Quickshell.env("HOME") + "/.config/whisper-dictate/dictate.conf"
+        watchChanges: true
+        onFileChanged: this.reload()
+        onLoaded: {
+            const m = this.text().match(/^\s*QS_BAR_MIC\s*=\s*(on|true|1|yes)\s*$/im);
+            dictateRoot.mouseBar = !!m;
+        }
+        onLoadFailed: dictateRoot.mouseBar = false
+    }
 
     Timer {
         running: dictateRoot.recording
