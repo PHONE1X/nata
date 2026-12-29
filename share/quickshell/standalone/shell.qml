@@ -11,7 +11,8 @@ PanelWindow {
     readonly property bool recording: dictation.active === true
     readonly property int queued: (dictation.pending ?? 0) + (dictation.ready ?? 0)
     readonly property bool working: dictation.processing === true || (dictation.pending ?? 0) > 0
-    readonly property bool shouldShow: recording || queued > 0 || working
+    // Кнопка микрофона видна всегда: мышь — доступная альтернатива хоткею.
+    readonly property bool shouldShow: true
     property real nowEpoch: Date.now() / 1000
     readonly property int elapsedSeconds: recording ? Math.max(0, Math.floor(nowEpoch - (dictation.startedAt ?? 0))) : 0
 
@@ -33,7 +34,7 @@ PanelWindow {
     implicitHeight: 32
     exclusiveZone: 0
     color: "transparent"
-    visible: shouldShow
+    visible: true
 
     FileView {
         path: Quickshell.env("HOME") + "/.local/state/quickshell/states.json"
@@ -78,7 +79,7 @@ PanelWindow {
             spacing: 6
 
             Text {
-                text: root.recording ? "mic" : (root.working ? "sync" : "hourglass_top")
+                text: root.recording ? "mic" : (root.working ? "sync" : "mic")
                 font.family: "Material Symbols Rounded"
                 font.pixelSize: 18
                 color: "#f5f5f5"

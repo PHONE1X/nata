@@ -276,6 +276,102 @@ pub fn learn_rules() -> Result<String, String> {
     display(out)
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DictationState {
+    pub active: bool,
+    pub processing: bool,
+    pub pending: u64,
+    pub ready: u64,
+    pub started_at: u64,
+    pub target: String,
+}
+
+fn parse_nonneg(value: Option<&serde_json::Value>) -> u64 {
+    value.and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+/// Чистый разбор states.json (общего файла с Quickshell). Битый/отсутствующий
+/// файл означает «готова» и не должен ломать кнопку микрофона.
+pub fn parse_dictation_state(raw: &str) -> DictationState {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return DictationState::default();
+    };
+    let Some(d) = root.get("dictation").and_then(|v| v.as_object()) else {
+        return DictationState::default();
+    };
+    let pending = parse_nonneg(d.get("pending"));
+    let ready = parse_nonneg(d.get("ready"));
+    DictationState {
+        active: d.get("active").and_then(|v| v.as_bool()).unwrap_or(false),
+        processing: d.get("processing").and_then(|v| v.as_bool()).unwrap_or(false)
+            || pending > 0
+            || ready > 0,
+        pending,
+        ready,
+        started_at: parse_nonneg(d.get("startedAt")),
+        target: d
+            .get("target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect(),
+    }
+}
+
+fn state_file_path() -> PathBuf {
+    let raw = crate::config::get("STATE_FILE", "~/.local/state/quickshell/states.json");
+    if let Some(tail) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .map(|h| h.join(tail))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+pub fn dictation_state() -> DictationState {
+    let path = state_file_path();
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return DictationState::default();
+    };
+    if !meta.is_file() || meta.len() > 512 * 1024 {
+        return DictationState::default();
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => parse_dictation_state(&raw),
+        Err(_) => DictationState::default(),
+    }
+}
+
+/// Запускает `whisper-dictate --ui-toggle` отдельным процессом: кнопка мыши
+/// должна работать и тогда, когда настройки закрыты/свёрнуты, а тяжёлая
+/// обработка не блокирует интерфейс GTK.
+pub fn toggle_dictation() -> Result<String, String> {
+    let local = std::env::var_os("HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .map(|h| h.join(".local/bin/whisper-dictate"))
+        .filter(|p| p.is_file());
+    let prog = local
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "whisper-dictate".into());
+    let mut child = Command::new(prog)
+        .arg("--ui-toggle")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить whisper-dictate: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok("Команда диктовки запущена".into())
+}
+
 pub fn set_key(name: &str, value: String) -> Result<String, String> {
     set_key_with("whisper-dictate-setup", name, value)
 }
@@ -633,6 +729,20 @@ pub fn log_tail() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dictation_state_parses_and_defaults() {
+        let s = super::parse_dictation_state(r#"{"dictation":{"active":true,"processing":false,"pending":2,"ready":1,"startedAt":176,"target":"Kitty"}}"#);
+        assert!(s.active && s.processing);
+        assert_eq!(s.pending, 2);
+        assert_eq!(s.ready, 1);
+        assert_eq!(s.started_at, 176);
+        assert_eq!(s.target, "Kitty");
+        let idle = super::parse_dictation_state(r#"{"dictation":{}}"#);
+        assert!(!idle.active && !idle.processing);
+        assert_eq!(idle.started_at, 0);
+        assert_eq!(super::parse_dictation_state("not json"), super::DictationState::default());
+        assert_eq!(super::parse_dictation_state("{}"), super::DictationState::default());
+    }
     #[test]
     fn exact_key_names_only() {
         let result = key_status_text(concat!("Сохранённые имена ключей:\nopenrouter\nsk-or-", "v1-hidden\nAIzaSecret\ngemini=raw\ndeepl\n"));

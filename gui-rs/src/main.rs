@@ -8,8 +8,10 @@ mod runtime;
 mod ui;
 use adw::prelude::*;
 use gtk::{gio, glib};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 fn last_message(raw: &str) -> String {
     let fields: BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once('\t')).collect();
@@ -340,6 +342,103 @@ fn checks() -> gtk::Box {
     );
     page
 }
+/// Постоянная строка состояния с большой кнопкой микрофона: доступная
+/// альтернатива горячей клавише для тех, кому трудно нажимать несколько
+/// клавиш одновременно. Клик запускает `whisper-dictate --ui-toggle`.
+fn dictation_bar() -> gtk::Box {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    bar.set_margin_top(8);
+    bar.set_margin_bottom(8);
+    bar.set_margin_start(14);
+    bar.set_margin_end(14);
+
+    let btn = gtk::Button::new();
+    btn.set_size_request(250, 46);
+    btn.add_css_class("suggested-action");
+    btn.set_tooltip_text(Some(
+        "Начать или остановить диктовку мышью. При запуске из окна Nata фокус вернётся в предыдущее окно.",
+    ));
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    content.set_halign(gtk::Align::Center);
+    let icon = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
+    icon.set_pixel_size(22);
+    let label = gtk::Label::new(Some("Начать диктовку"));
+    label.add_css_class("heading");
+    content.append(&icon);
+    content.append(&label);
+    btn.set_child(Some(&content));
+    btn.update_property(&[gtk::accessible::Property::Label("Начать диктовку")]);
+
+    let status = gtk::Label::builder()
+        .label("Готова. Кнопка или горячая клавиша — начать диктовку.")
+        .xalign(0.)
+        .hexpand(true)
+        .wrap(true)
+        .build();
+    bar.append(&btn);
+    bar.append(&status);
+
+    let busy = Rc::new(Cell::new(false));
+    {
+        let btn = btn.clone();
+        let label = label.clone();
+        let icon = icon.clone();
+        let status = status.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+            let st = runtime::dictation_state();
+            if st.active {
+                label.set_text("Остановить и вставить");
+                icon.set_icon_name(Some("media-playback-stop-symbolic"));
+                btn.remove_css_class("suggested-action");
+                btn.add_css_class("destructive-action");
+                btn.update_property(&[gtk::accessible::Property::Label("Остановить и вставить")]);
+                let target = if st.target.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", st.target)
+                };
+                status.set_text(&format!(
+                    "● Идёт запись{target} — нажмите кнопку ещё раз, чтобы остановить."
+                ));
+            } else if st.processing {
+                label.set_text("Начать диктовку");
+                icon.set_icon_name(Some("audio-input-microphone-symbolic"));
+                btn.remove_css_class("destructive-action");
+                btn.add_css_class("suggested-action");
+                btn.update_property(&[gtk::accessible::Property::Label("Начать диктовку")]);
+                status.set_text("Распознавание…");
+            } else {
+                label.set_text("Начать диктовку");
+                icon.set_icon_name(Some("audio-input-microphone-symbolic"));
+                btn.remove_css_class("destructive-action");
+                btn.add_css_class("suggested-action");
+                btn.update_property(&[gtk::accessible::Property::Label("Начать диктовку")]);
+                status.set_text("Готова. Кнопка или горячая клавиша — начать диктовку.");
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    {
+        let status = status.clone();
+        let busy = busy.clone();
+        btn.connect_clicked(move |_| {
+            if busy.get() {
+                return;
+            }
+            busy.set(true);
+            match runtime::toggle_dictation() {
+                Ok(_) => status.set_text("Команда отправлена…"),
+                Err(e) => status.set_text(&format!("Не удалось запустить диктовку: {e}")),
+            }
+            let busy = busy.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+                busy.set(false);
+            });
+        });
+    }
+    bar
+}
+
 fn window(app: &adw::Application) {
     if let Some(w) = app.active_window() {
         w.present();
@@ -434,6 +533,8 @@ fn window(app: &adw::Application) {
         }
     });
     outer.append(&flap);
+    outer.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    outer.append(&dictation_bar());
     win.set_content(Some(&outer));
     win.present();
 }

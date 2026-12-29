@@ -73,6 +73,9 @@
 #                                   запись), queue (выбросить всё, что ждёт,
 #                                   обрабатывается или ждёт возврата в окно)
 #                                   или all (по умолчанию)
+#   whisper-dictate --ui-toggle — то же, но из GUI-кнопки: при старте из окна
+#     Nata целью становится предыдущее внешнее окно, при остановке фокус
+#     возвращается в него.
 #   whisper-dictate --run-pending-watcher — следить за $PENDING_DIR (см. пункт 4
 #                                   выше); запускается сам собой, руками не
 #                                   нужно
@@ -119,6 +122,20 @@ if test -z "$WD_LIBDIR"
 end
 source $WD_LIBDIR/common.fish
 source $WD_LIBDIR/wm.fish
+
+# Ранее активное внешнее окно (focusHistoryID > 0), кроме окон самой Nata.
+# "address\ttitle\tclass" или пусто. Нужно кнопке мыши в окне настроек:
+# клик делает активной Nata, а текст должен уйти в предыдущее окно.
+function wd_wm_previous_window
+    wd_wm_hyprland; or return 0
+    hyprctl clients -j 2>/dev/null | jq -r '
+        [.[] | select((.focusHistoryID // 0) > 0)
+             | select((((.class // "") | ascii_downcase) | test("nata|whisper-dictate")) | not)
+             | select(((.title // "") | test("Настройки Nata|Nata · Диктовка|Nata · голосовая диктовка")) | not)]
+        | sort_by(.focusHistoryID) | first // empty
+        | [(.address // ""), (.title // ""), (.class // "")] | @tsv' 2>/dev/null
+end
+
 
 # Записи, текст и рабочие файлы приватны уже при создании.
 umask 077
@@ -288,6 +305,9 @@ set -g CLOUD_URL (wd_conf CLOUD_URL https://openrouter.ai/api/v1/audio/transcrip
 # 28.12.2026: живой предпросмотр текста во время записи (TinyASR streaming).
 # Включается отдельно; повышает нагрузку на CPU (сессия считает постоянно).
 set -g STREAMING (wd_conf STREAMING off)
+# 29.12.2026: запуск/остановка кнопкой мыши из окна Nata (--ui-toggle).
+# Тогда целью становится ранее активное внешнее окно, а не сама Nata.
+set -g DICTATE_UI_TOGGLE 0
 # Потолок ожидания ответа облака: минимум секунд и добавка за секунду записи.
 # Для медленных бэкендов (пакетный Speechmatics) поднимать в dictate.conf.
 set -g CLOUD_MIN_TIMEOUT (wd_conf CLOUD_MIN_TIMEOUT 5)
@@ -2405,12 +2425,29 @@ function dictate_start
     set -l addr ""
     set -l title ""
     set -l class ""
+    set -l ui_refocus false
     set -l win (wd_wm_active_window)
     if test -n "$win"
         set -l p (string split \t -- "$win")
         set addr $p[1]
         set title $p[2]
         set class $p[3]
+    end
+    # Кнопка микрофона в окне Nata: сам клик делает активной Nata, поэтому
+    # берём предыдущее внешнее окно из истории фокуса Hyprland и возвращаем
+    # туда фокус — иначе живой текст и итог ушли бы в настройки.
+    if test "$DICTATE_UI_TOGGLE" = 1; and test -n "$win"
+        set -l lclass (string lower -- "$class")
+        if string match -q '*nata*' -- "$lclass"; or string match -q '*whisper-dictate*' -- "$lclass"; or string match -q '*Настройки Nata*' -- "$title"; or string match -q '*Nata · Диктовка*' -- "$title"
+            set -l prev (wd_wm_previous_window)
+            if test -n "$prev"
+                set -l pp (string split \t -- "$prev")
+                set addr $pp[1]
+                set title $pp[2]
+                set class $pp[3]
+                set ui_refocus true
+            end
+        end
     end
 
     echo $seq > $LOCKDIR/seq
@@ -2447,6 +2484,10 @@ function dictate_start
     dictate_stream_start $wav $seq "$addr"
     dictate_log "START $seq: primary=$rec_target raw=$raw_target target=$addr [$class] \"$title\""
     dictate_sync_state
+    if test "$ui_refocus" = true; and test -n "$addr"
+        sleep 0.05
+        wd_wm_focus $addr >/dev/null 2>&1
+    end
 end
 
 function dictate_stop
@@ -2459,6 +2500,21 @@ function dictate_stop
 
     test -n "$seq"; or set seq (dictate_next_seq)
     test -n "$wav"; or set wav $DICT_DIR/rec-$seq.wav
+
+    # Остановка кнопкой мыши: клик по Nata перевёл фокус в настройки, а текст
+    # должен появиться в целевом окне — возвращаем фокус туда до распознавания
+    # и вставки (live-помощник и обычная вставка увидят правильное окно).
+    if test "$DICTATE_UI_TOGGLE" = 1; and test -n "$addr"
+        set -l cur (wd_wm_active_address)
+        if test -z "$cur"; or test "$cur" != "$addr"
+            wd_wm_focus $addr >/dev/null 2>&1
+            for i in (seq 1 10)
+                test (wd_wm_active_address) = "$addr"; and break
+                sleep 0.05
+            end
+            sleep 0.07
+        end
+    end
 
     # dictate_kill_lock ждёт выхода pw-record (см. dictate_kill_pid), так что
     # заголовок WAV к этому моменту уже дописан — фиксированная пауза не нужна.
@@ -2536,6 +2592,10 @@ switch "$argv[1]"
     case --run-worker
         dictate_run_worker
         exit 0
+    case --ui-toggle
+        # Кнопка мыши в GUI: то же переключение, но с выбором предыдущего
+        # внешнего окна при старте и возвратом фокуса при остановке.
+        set -g DICTATE_UI_TOGGLE 1
     case --retry-failed
         dictate_retry_failed
         exit 0

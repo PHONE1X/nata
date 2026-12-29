@@ -13,7 +13,10 @@ MouseArea {
     readonly property bool recording: dictation.active
     readonly property int queued: dictation.pending + dictation.ready
     readonly property bool working: dictation.pending > 0 || dictation.processing
-    readonly property bool shouldShow: recording || queued > 0 || working
+    // 29.12.2026: кнопка микрофона всегда видна в баре — мышью можно
+    // запускать и останавливать диктовку без горячей клавиши. Клик по бару
+    // (layer-shell) не забирает фокус у целевого окна.
+    readonly property bool shouldShow: true
     property int nowEpoch: Date.now() / 1000
     readonly property int elapsedSeconds: recording ? Math.max(0, nowEpoch - dictation.startedAt) : 0
     readonly property color colText: Appearance.colors.colOnLayer0
@@ -50,7 +53,7 @@ MouseArea {
         spacing: 6
 
         MaterialSymbol {
-            text: dictateRoot.recording ? "mic" : (dictateRoot.working ? "sync" : "hourglass_top")
+            text: dictateRoot.recording ? "mic" : (dictateRoot.working ? "sync" : "mic")
             iconSize: Appearance.font.pixelSize.larger
             color: dictateRoot.colText
         }
