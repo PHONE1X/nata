@@ -102,7 +102,7 @@ mod native {
         let h =
             unsafe { OpenProcess(0x0010_0000 | PROCESS_QUERY_LIMITED_INFORMATION, 0, plan.pid) };
         if h.is_null() {
-            return Err("Не удалось открыть завершаемый Nata".into());
+            return Err("Не удалось открыть завершаемый ДиктоКлик".into());
         }
         let parent = Parent(h);
         let mut path = vec![0u16; 32768];
@@ -135,7 +135,7 @@ mod native {
         let target = fs::canonicalize(std::env::current_exe().map_err(fail)?).map_err(fail)?;
         let target_dir = target.parent().ok_or("Нет каталога приложения")?;
         if target == download || target.starts_with(&updates) {
-            return Err("Запустите установленную/портативную Nata вне каталога обновлений".into());
+            return Err("Запустите ДиктоКлик вне каталога обновлений".into());
         }
         let old_sha = verify_exe(&target)?;
         // Fail before quitting if the target directory is not writable.
@@ -168,7 +168,7 @@ mod native {
         let res = (|| {
             let bytes = serde_json::to_vec(&plan).map_err(fail)?;
             fs::write(stage.path().join("plan.json"), bytes).map_err(fail)?;
-            status_at(&updates, "Ожидание завершения Nata…")?;
+            status_at(&updates, "Ожидание завершения ДиктоКлик…")?;
             let mut child = Command::new(&helper)
                 .arg(FLAG)
                 .creation_flags(CREATE_NO_WINDOW)
@@ -240,7 +240,7 @@ mod native {
         fs::write(stage.join("ready"), b"ready").map_err(fail)?;
         if unsafe { WaitForSingleObject(parent.0, 45000) } != WAIT_OBJECT_0 {
             let _ = fs::remove_file(&p.staged);
-            return Err("Nata не завершилась за 45 секунд, обновление отменено".into());
+            return Err("ДиктоКлик не завершился за 45 секунд, обновление отменено".into());
         }
         let nonce = stage
             .file_name()

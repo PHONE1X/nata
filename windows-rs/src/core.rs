@@ -39,7 +39,7 @@ pub struct Settings {
     pub streaming: bool,
     pub widget_enabled: bool,
     pub widget_pinned: bool,
-    /// Opt-in: use the tray icon as a microphone rather than opening settings.
+    /// Old profiles with an explicit false keep their choice.
     pub tray_click_dictates: bool,
     pub floating_mic: bool,
     /// Screen coordinates in virtual-desktop pixels; negative monitors are valid.
@@ -74,7 +74,7 @@ impl Default for Settings {
             streaming: false,
             widget_enabled: false,
             widget_pinned: false,
-            tray_click_dictates: false,
+            tray_click_dictates: true,
             floating_mic: false,
             floating_position: None,
             fallback_device: String::new(),
@@ -89,6 +89,16 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Overlay switches apply immediately without committing unrelated form edits.
+    pub fn apply_mouse(&mut self, draft: &Self, reset: bool) {
+        self.tray_click_dictates = draft.tray_click_dictates;
+        self.floating_mic = draft.floating_mic || reset;
+        self.widget_enabled = draft.widget_enabled;
+        self.widget_pinned = draft.widget_pinned;
+        if reset {
+            self.floating_position = None;
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         if self.schema != 1 {
             bail!("Неизвестная версия конфига: {}", self.schema)
@@ -364,7 +374,7 @@ mod tests {
         assert_eq!(s.device, "legacy-mic");
         assert_eq!(s.hotkey, "Ctrl+Shift+F8");
         assert!(!s.streaming && !s.widget_enabled && !s.widget_pinned);
-        assert!(!s.floating_mic && !s.tray_click_dictates && s.floating_position.is_none());
+        assert!(!s.floating_mic && s.tray_click_dictates && s.floating_position.is_none());
         assert!(!s.learn.enabled && !s.learn.auto_switch && !s.whisper_fallback);
         assert_eq!(s.backend, Backend::TinyAsr);
         assert_eq!(fs::read(&p).unwrap(), legacy);

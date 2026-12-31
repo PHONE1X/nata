@@ -1,11 +1,8 @@
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::{Read, Write},
-    path::Path,
-    sync::mpsc,
-};
+#[cfg(any(not(feature = "bundled"), test))]
+use std::io::Read;
+use std::{fs, io::Write, path::Path, sync::mpsc};
 use tempfile::NamedTempFile;
 pub const REV: &str = "39021c5372df3d311c9968583c60331e03ab097b";
 pub const FILES: [(&str, u64, &str); 3] = [
@@ -42,6 +39,7 @@ pub fn ready(dir: &Path) -> bool {
         .iter()
         .all(|(n, l, _)| fs::metadata(dir.join(n)).is_ok_and(|m| m.is_file() && m.len() == *l))
 }
+#[cfg(any(not(feature = "bundled"), test))]
 fn unpack(reader: impl Read, dir: &Path, name: &str, len: u64, hash: &str) -> Result<()> {
     let mut gz = flate2::read::GzDecoder::new(reader.take(42_000_000)).take(len + 1);
     let mut f = NamedTempFile::new_in(dir)?;
@@ -54,6 +52,39 @@ fn unpack(reader: impl Read, dir: &Path, name: &str, len: u64, hash: &str) -> Re
     f.persist(dir.join(name)).map_err(|e| e.error)?;
     Ok(())
 }
+pub fn verified(dir: &Path) -> bool {
+    FILES
+        .iter()
+        .all(|(name, len, hash)| verify(&dir.join(name), *len, hash).is_ok())
+}
+
+/// Release builds can repair a clean profile without a network connection.
+/// The model files come from `examples/install_models`, never from the user's audio.
+#[cfg(feature = "bundled")]
+pub fn install(dir: &Path, progress: impl Fn(&str)) -> Result<()> {
+    const DATA: [&[u8]; 3] = [
+        include_bytes!(concat!(env!("DIKTOCLICK_MODELS"), "/en-ru-uk.tzf")),
+        include_bytes!(concat!(env!("DIKTOCLICK_MODELS"), "/silero_vad.onnx")),
+        include_bytes!(concat!(env!("DIKTOCLICK_MODELS"), "/tinypar.tpar")),
+    ];
+    fs::create_dir_all(dir)?;
+    for ((name, len, hash), bytes) in FILES.into_iter().zip(DATA) {
+        let dest = dir.join(name);
+        if verify(&dest, len, hash).is_ok() {
+            continue;
+        }
+        progress(name);
+        let mut tmp = NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        verify(tmp.path(), len, hash)
+            .with_context(|| format!("Ошибка встроенной модели {name}"))?;
+        tmp.persist(dest).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "bundled"))]
 pub fn install(dir: &Path, progress: impl Fn(&str)) -> Result<()> {
     fs::create_dir_all(dir)?;
     let c = crate::service::client(false, 180)?;
@@ -228,6 +259,19 @@ pub fn spawn_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "bundled")]
+    #[test]
+    fn clean_offline_bootstrap_and_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = tmp.path().join("Диктовка пользователя");
+        install(&models, |_| {}).unwrap();
+        Engine::load(&models, 2).unwrap();
+        install(&models, |_| panic!("reinstalled")).unwrap();
+        fs::write(models.join(FILES[2].0), vec![0; FILES[2].1 as usize]).unwrap();
+        assert!(!verified(&models));
+        install(&models, |name| assert_eq!(name, FILES[2].0)).unwrap();
+        assert!(verified(&models));
+    }
     #[test]
     fn stream_words_joins_and_marks() {
         let w = |t: &str, join: bool| tinyasr::Word {

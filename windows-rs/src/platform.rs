@@ -26,7 +26,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 pub fn show_main_window() {
     unsafe {
-        let w = FindWindowW(null(), wide("Nata · Диктовка").as_ptr());
+        let w = FindWindowW(null(), wide("ДиктоКлик · Диктовка").as_ptr());
         if !w.is_null() {
             let mut pid = 0;
             GetWindowThreadProcessId(w, &mut pid);
@@ -43,7 +43,7 @@ pub fn alert(s: &str) {
         MessageBoxW(
             null_mut(),
             wide(s).as_ptr(),
-            wide("Nata").as_ptr(),
+            wide("ДиктоКлик").as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
     }
@@ -62,7 +62,9 @@ impl Instance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(h);
-                bail!("Nata уже запущена. Откройте настройки через значок в трее.")
+                bail!(
+                    "ДиктоКлик уже запущен. Нажмите правой кнопкой на микрофон рядом с часами → Настройки."
+                )
             }
             Ok(Self(h))
         }
@@ -339,6 +341,10 @@ enum Command {
 }
 pub struct Tray(Sender<Command>);
 impl Tray {
+    #[cfg(test)]
+    pub fn disconnected() -> Self {
+        Self(mpsc::channel().0)
+    }
     pub fn tip(&self, s: &str) {
         let _ = self.0.send(Command::Tip(s.into()));
     }
@@ -389,7 +395,11 @@ fn tray_log(msg: &str) {
 unsafe extern "system" fn wnd(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     // Shell may send callbacks directly with SendMessage; processing only PeekMessage
     // drops those. Keep native callbacks in the wndproc and drain after DispatchMessage.
-    if m == WM_APP + 10 || m == WM_HOTKEY || TASKBAR_MSG.with(|v| v.get() != 0 && v.get() == m) {
+    if m == WM_APP + 10
+        || m == WM_HOTKEY
+        || m == WM_DISPLAYCHANGE
+        || TASKBAR_MSG.with(|v| v.get() != 0 && v.get() == m)
+    {
         TRAY_MESSAGES.with(|q| {
             if let Ok(mut q) = q.try_borrow_mut() {
                 if q.len() < 128 {
@@ -428,10 +438,18 @@ unsafe fn icon(w: HWND, s: &str, record: bool) -> NOTIFYICONDATAW {
         n.uID = 1;
         n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
         n.uCallbackMessage = WM_APP + 10;
-        n.hIcon = LoadIconW(
-            null_mut(),
-            if record { IDI_WARNING } else { IDI_APPLICATION },
+        n.hIcon = LoadImageW(
+            GetModuleHandleW(null()),
+            (if record { 102usize } else { 101usize }) as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
         );
+        if n.hIcon.is_null() {
+            tray_log("icon resource unavailable");
+            n.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        }
         let text: Vec<u16> = s.encode_utf16().take(126).collect();
         n.szTip[..text.len()].copy_from_slice(&text);
         n
@@ -502,11 +520,16 @@ unsafe fn pump(
         if w.is_null() {
             return Err(std::io::Error::last_os_error().into());
         }
-        let mut tip = String::from("Nata • готова");
+        let mut tip = String::from("ДиктоКлик • готов к записи");
         let mut n = icon(w, &tip, false);
         let img = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         TASKBAR_MSG.with(|v| v.set(img));
         let mut version4 = add_icon(&mut n);
+        if version4.is_none() {
+            let _ = events.send(TrayEvent::Notice(
+                "Windows не добавила микрофон в трей. Повторяем регистрацию…".into(),
+            ));
+        }
         let mut retry_at = Instant::now() + Duration::from_secs(2);
         let mut id = 1;
         let mut bound = match bind(w, id, &key) {
@@ -520,8 +543,7 @@ unsafe fn pump(
         let mut indicator: Option<crate::widget::Widget> = None;
         let mut indicator_failed = false;
         let mut widget_enabled = false;
-        let mut previous: Option<OverlaySnapshot> = None;
-        let mut tray_toggle = false;
+        let mut tray_toggle = true;
         let mut floating_enabled = false;
         let mut floating_pos = None;
         let mut floating: Option<crate::widget::Floating> = None;
@@ -543,11 +565,11 @@ unsafe fn pump(
                         }
                     }
                 }
-                if previous.as_ref() != Some(&snap) {
-                    if let Some(w) = indicator.as_mut() {
-                        w.update(snap.1, snap.2, &snap.3);
+                if let Some(w) = indicator.as_mut() {
+                    w.update(snap.1, snap.2, &snap.3);
+                    if w.clicked() && !tip.contains("распознавание") {
+                        let _ = events.send(TrayEvent::MouseToggle);
                     }
-                    previous = Some(snap);
                 }
             }
             if version4.is_none() && Instant::now() >= retry_at {
@@ -591,19 +613,16 @@ unsafe fn pump(
                     }
                     Ok(Command::Usage(t, e, x, y)) => {
                         tray_toggle = t;
-                        if floating_enabled != e {
-                            floating_failed = false;
-                        }
+                        floating_failed = false;
                         floating_enabled = e;
                         let pos = x.zip(y);
-                        if pos != floating_pos {
-                            floating_pos = pos;
-                            if let Some(f) = floating.as_mut() {
-                                f.reposition(pos);
-                            }
-                        }
+                        floating_pos = pos;
                         if !e {
                             floating.take();
+                        } else if let Some(f) = floating.as_mut() {
+                            if let Err(e) = f.reposition(pos) {
+                                let _ = events.send(TrayEvent::Notice(e));
+                            }
                         }
                     }
                     Ok(Command::Bind(new, reply)) => {
@@ -635,6 +654,9 @@ unsafe fn pump(
                 use nata_windows::indicator::{TrayAction, tray_action};
                 if message == WM_HOTKEY && wp == id as usize {
                     let _ = events.send(TrayEvent::Toggle(target(), Instant::now()));
+                } else if message == WM_DISPLAYCHANGE {
+                    floating.take();
+                    floating_failed = false;
                 } else if img != 0 && message == img {
                     tray_log("TaskbarCreated");
                     version4 = add_icon(&mut n);
@@ -671,12 +693,17 @@ unsafe fn pump(
                                 4,
                                 wide("Начать / остановить диктовку").as_ptr(),
                             );
-                            AppendMenuW(menu, MF_STRING, 1, wide("Настройки Nata").as_ptr());
+                            AppendMenuW(menu, MF_STRING, 1, wide("Настройки ДиктоКлик").as_ptr());
                             AppendMenuW(
                                 menu,
                                 MF_STRING | if widget_enabled { MF_CHECKED } else { 0 },
                                 3,
-                                wide("Показывать виджет").as_ptr(),
+                                wide(if widget_enabled {
+                                    "Скрыть виджет"
+                                } else {
+                                    "Показать и закрепить виджет"
+                                })
+                                .as_ptr(),
                             );
                             AppendMenuW(menu, MF_STRING, 2, wide("Выход").as_ptr());
                             let mut p: POINT = zeroed();

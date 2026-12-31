@@ -49,7 +49,7 @@ impl App {
                     self.update_page.applying = false;
                 }
                 self.update_page.result = None;
-                self.update_page.note = "Проверка обновления прервалась. Закройте и снова запустите Nata, если она не отвечает.".into();
+                self.update_page.note = "Проверка обновления прервалась. Закройте и снова запустите ДиктоКлик, если она не отвечает.".into();
                 return;
             }
         };
@@ -68,7 +68,7 @@ impl App {
             }
             Outcome::Download(Ok(d)) => {
                 page.allow_missing_hash = false;
-                page.note=if d.installer{"Переносимого файла нет. Установщик сохранён. Nata не будет запускать его или заменять им программу."}
+                page.note=if d.installer{"Переносимого файла нет. Установщик сохранён. ДиктоКлик не будет запускать его или заменять им программу."}
                     else if d.verified{"Файл готов. SHA-256 совпал с опубликованным. Приложение ещё не изменено."}
                     else{"Файл загружен, но для него не опубликован проверочный SHA-256. Вычисленный хеш сам по себе не подтверждает происхождение."}.into();
                 page.downloaded = Some(d);
@@ -128,7 +128,7 @@ impl App {
         if let Some(a) = &r.selected {
             ui.label(format!("Выбран: {}", a.name));
         } else {
-            ui.label("Исполняемых файлов Nata для этой версии нет.");
+            ui.label("Исполняемых файлов ДиктоКлик для этой версии нет.");
             return;
         }
         if !r.newer {
@@ -181,7 +181,7 @@ impl App {
         if ui
             .add_enabled(
                 can_apply,
-                egui::Button::new("Применить и перезапустить Nata"),
+                egui::Button::new("Применить и перезапустить ДиктоКлик"),
             )
             .clicked()
             && !self.busy.swap(true, Ordering::AcqRel)

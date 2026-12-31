@@ -1,4 +1,4 @@
-//! Noninteractive Windows status overlay. Lives on the existing tray
+//! Clickable Windows status overlay. Lives on the existing tray
 //! message-pump thread; no dependency on the main viewport and, in particular, no focus transfer.
 use std::{
     marker::PhantomData,
@@ -16,9 +16,9 @@ const SHORT: i32 = 42;
 const TALL: i32 = 116;
 const MARGIN: i32 = 24;
 const ALPHA: u8 = 236;
-const BG: u32 = 0x00242120; // COLORREF: BGR
+const BG: u32 = 0x00291F19; // COLORREF: BGR
 const BODY: u32 = 0x00E8E8E8;
-const TITLE: u32 = 0x00CDE9A4;
+const TITLE: u32 = 0x00D6E462;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -40,6 +40,8 @@ fn label(s: &str, limit: usize) -> Vec<u16> {
 struct Labels {
     title: Vec<u16>,
     text: Vec<u16>,
+    pressed: bool,
+    clicked: bool,
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -52,7 +54,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
                 return 1;
             }
-            WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
+            WM_NCHITTEST => return HTCLIENT as LRESULT,
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CANCELMODE => {
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Labels;
+                if let Some(data) = p.as_mut() {
+                    if msg == WM_LBUTTONUP && data.pressed {
+                        data.clicked = true;
+                    }
+                    data.pressed = msg == WM_LBUTTONDOWN;
+                }
+                return 0;
+            }
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_ERASEBKGND => return 1, // paint fills the entire client area
             WM_PAINT => {
@@ -137,6 +149,7 @@ impl Widget {
             let class_name = wide("NataStatusNonActivatingOverlayV1");
             let mut wc: WNDCLASSW = zeroed();
             wc.lpfnWndProc = Some(wnd_proc);
+            wc.hCursor = LoadCursorW(null_mut(), IDC_HAND);
             wc.hInstance = instance;
             wc.lpszClassName = class_name.as_ptr();
             if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
@@ -145,15 +158,13 @@ impl Widget {
             let labels = Box::into_raw(Box::new(Labels {
                 title: wide("Готово"),
                 text: vec![0],
+                pressed: false,
+                clicked: false,
             }));
             let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_LAYERED,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_name.as_ptr(),
-                wide("Nata: состояние").as_ptr(),
+                wide("ДиктоКлик: диктовка").as_ptr(),
                 WS_POPUP,
                 0,
                 0,
@@ -186,18 +197,30 @@ impl Widget {
         }
     }
 
+    pub fn clicked(&mut self) -> bool {
+        unsafe { std::mem::take(&mut (*self.labels).clicked) && self.visible }
+    }
     pub fn update(&mut self, visible: bool, title: &str, text: &str) {
         unsafe {
             if !visible {
                 if self.visible {
                     ShowWindow(self.hwnd, SW_HIDE);
                     self.visible = false;
+                    (*self.labels).pressed = false;
+                    (*self.labels).clicked = false;
                     self.position = None;
                 }
                 return;
             }
 
-            let next_title = label(title, 80);
+            let next_title = label(
+                match title {
+                    "Готово" => "ДиктоКлик    ·    Начать диктовку",
+                    "● Запись" => "Идёт запись    ·    Остановить и вставить",
+                    _ => title,
+                },
+                80,
+            );
             let next_text = label(text, 220);
             // End the mutable borrow before Win32 calls that may synchronously paint.
             let (changed, has_text) = {
@@ -270,7 +293,7 @@ impl Drop for Widget {
     }
 }
 
-/// Separate non-activating microphone button, not the click-through status overlay.
+/// Separate draggable non-activating microphone button.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MicPhase {
     Ready,
@@ -286,8 +309,8 @@ pub enum FloatingAction {
     Click,
     Moved(i32, i32),
 }
-const MIC_W: i32 = 146;
-const MIC_H: i32 = 42;
+const MIC_W: i32 = 180;
+const MIC_H: i32 = 50;
 unsafe extern "system" fn mic_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MicData;
@@ -324,8 +347,8 @@ unsafe extern "system" fn mic_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     GetClientRect(hwnd, &mut area);
                     let phase = data.as_ref().map(|d| d.phase).unwrap_or(MicPhase::Ready);
                     let (bg, title) = match phase {
-                        MicPhase::Ready => (0x00242120, "● Микрофон"),
-                        MicPhase::Recording => (0x00263092, "■ Стоп"),
+                        MicPhase::Ready => (0x00D6E462, "● Диктовать"),
+                        MicPhase::Recording => (0x007A83FF, "■ Стоп"),
                         MicPhase::Processing => (0x00605032, "… Распознавание"),
                     };
                     let brush = CreateSolidBrush(bg);
@@ -336,7 +359,14 @@ unsafe extern "system" fn mic_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let font = GetStockObject(DEFAULT_GUI_FONT);
                     let old = SelectObject(dc, font);
                     SetBkMode(dc, TRANSPARENT as i32);
-                    SetTextColor(dc, 0x00ffffff);
+                    SetTextColor(
+                        dc,
+                        if phase == MicPhase::Processing {
+                            0x00ffffff
+                        } else {
+                            0x002E2110
+                        },
+                    );
                     DrawTextW(
                         dc,
                         wide(title).as_ptr(),
@@ -371,6 +401,7 @@ impl Floating {
             let class = wide("NataMicNonActivatingV1");
             let mut wc: WNDCLASSW = zeroed();
             wc.lpfnWndProc = Some(mic_proc);
+            wc.hCursor = LoadCursorW(null_mut(), IDC_HAND);
             wc.lpszClassName = class.as_ptr();
             wc.hInstance = instance;
             if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
@@ -384,7 +415,7 @@ impl Floating {
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 class.as_ptr(),
-                wide("Nata: микрофон").as_ptr(),
+                wide("ДиктоКлик: микрофон").as_ptr(),
                 WS_POPUP,
                 0,
                 0,
@@ -407,17 +438,17 @@ impl Floating {
             if SetLayeredWindowAttributes(hwnd, 0, 244, LWA_ALPHA) == 0 {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            this.reposition(pos);
+            this.reposition(pos)?;
             Ok(this)
         }
     }
-    fn place(&self, x: i32, y: i32) {
+    fn place(&self, x: i32, y: i32) -> Result<(), String> {
         unsafe {
             let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
             let mut info: MONITORINFO = zeroed();
             info.cbSize = size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(m, &mut info) == 0 {
-                return;
+                return Err(std::io::Error::last_os_error().to_string());
             }
             let r = info.rcWork;
             let (x, y) = nata_windows::indicator::clamp_position(
@@ -427,7 +458,7 @@ impl Floating {
                 MIC_H,
                 [r.left, r.top, r.right, r.bottom],
             );
-            SetWindowPos(
+            if SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
@@ -435,10 +466,18 @@ impl Floating {
                 MIC_W,
                 MIC_H,
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-            );
+            ) == 0
+                || IsWindowVisible(self.hwnd) == 0
+            {
+                return Err(format!(
+                    "Не удалось показать кнопку: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
         }
     }
-    pub fn reposition(&mut self, pos: Option<(i32, i32)>) {
+    pub fn reposition(&mut self, pos: Option<(i32, i32)>) -> Result<(), String> {
         let default = unsafe {
             let m = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
             let mut info: MONITORINFO = zeroed();
@@ -453,7 +492,7 @@ impl Floating {
             }
         };
         let (x, y) = pos.unwrap_or(default);
-        self.place(x, y);
+        self.place(x, y)
     }
     pub fn phase(&mut self, tip: &str) {
         let phase = if tip.contains("запись") {
@@ -484,7 +523,7 @@ impl Floating {
             let dy = now.y.saturating_sub(initial.y);
             moved |= dx.unsigned_abs() > 4 || dy.unsigned_abs() > 4;
             if moved {
-                self.place(rect.left.saturating_add(dx), rect.top.saturating_add(dy));
+                let _ = self.place(rect.left.saturating_add(dx), rect.top.saturating_add(dy));
             }
             let released = (*self.data).released || GetAsyncKeyState(VK_LBUTTON as i32) >= 0;
             if !released {

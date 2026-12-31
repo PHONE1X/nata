@@ -1,3 +1,9 @@
+DiktoClick 0.3.0 — Windows x64
+cargo test --release --locked --lib --features bundled: 59 passed, 2 optional RUPunct smoke tests ignored.
+MSVC x64 (cargo xwin). Wine CLI: offline TinyASR on a Russian speech fixture. Headless layout: 8 sections, 5 window/scale combinations.
+Real WASAPI/Explorer/SendInput/UI Automation and EXE replacement still require Windows 10/11 tests; see TESTING.md.
+
+Historical results:
 Nata Windows 0.2.0 — проверка отдельной копии на 29.12.2026
 База: windows-port@688a89322d0467226350507d223513fc2a6c00ad
 Эталон: no-translate@dce9bf2ac140bc7a4555da3f51c877974fed2043

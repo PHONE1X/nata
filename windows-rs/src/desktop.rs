@@ -1,3 +1,6 @@
+#[path = "desktop_ui.rs"]
+mod desktop_ui;
+use nata_windows::overview::Outcome;
 #[path = "desktop_update.rs"]
 mod update_screen;
 use crate::{
@@ -65,6 +68,10 @@ fn log(p: &Path, event: &str) {
 }
 #[derive(Default)]
 struct Status {
+    level: f32,
+    elapsed: u64,
+    checking: bool,
+    check: String,
     phase: String,
     last: String,
     last_meta: String,
@@ -88,14 +95,17 @@ pub fn run() -> Result<()> {
     let hide = env::args().skip(1).any(|s| s == "--tray");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Nata · Диктовка")
-            .with_inner_size([850., 590.])
-            .with_min_inner_size([495., 390.])
+            .with_title("ДиктоКлик · Диктовка")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
+                "../assets/mic.png"
+            ))?)
+            .with_inner_size([810., 655.])
+            .with_min_inner_size([460., 360.])
             .with_visible(!hide),
         ..Default::default()
     };
     eframe::run_native(
-        "Nata · Диктовка",
+        "ДиктоКлик · Диктовка",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, p, settings, last_target)?))),
     )
@@ -111,6 +121,7 @@ struct App {
     tab: usize,
     msg: String,
     devices: Vec<String>,
+    loaded_devices: bool,
     tsv: String,
     a: String,
     b: String,
@@ -128,7 +139,6 @@ struct App {
     jobs: Vec<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
     update_page: update_screen::UpdatePage,
-    edit_widget_sync: bool,
     edit_polish_sync: Polish,
     edit_backend_sync: Backend,
 }
@@ -150,7 +160,7 @@ impl App {
         s: Settings,
         last_target: Arc<Mutex<Option<Target>>>,
     ) -> Result<Self> {
-        ctx.set_visuals(egui::Visuals::dark());
+        desktop_ui::configure(ctx);
         let (active, state) = (
             Arc::new(RwLock::new(s.clone())),
             Arc::new(Mutex::new(Status {
@@ -196,7 +206,32 @@ impl App {
             tray.clone(),
         );
         let (rt, rr) = mpsc::channel();
-        let busy = Arc::new(AtomicBool::new(false));
+        let bootstrap = cfg!(feature = "bundled") && s.backend == Backend::TinyAsr;
+        let busy = Arc::new(AtomicBool::new(bootstrap));
+        let installing = Arc::new(AtomicBool::new(bootstrap));
+        if bootstrap {
+            let (models, st, ct, busy, flag) = (
+                p.models.clone(),
+                state.clone(),
+                ctx.clone(),
+                busy.clone(),
+                installing.clone(),
+            );
+            thread::spawn(move || {
+                let result = engine::install(&models, |name| {
+                    note(&st, &ct, format!("Подготовка TinyASR: {name}"))
+                });
+                let msg = match result {
+                    Ok(()) => "TinyASR готов к работе без интернета.".into(),
+                    Err(e) => format!(
+                        "Не удалось подготовить TinyASR: {e:#}. Проверьте доступ к папке моделей и нажмите «Настроить автоматически»."
+                    ),
+                };
+                flag.store(false, Ordering::Release);
+                busy.store(false, Ordering::Release);
+                note(&st, &ct, msg);
+            });
+        }
         let busy_rt = busy.clone();
         let busy_events = busy.clone();
         let overlay_config = active.clone();
@@ -238,6 +273,9 @@ impl App {
                             let mut c = overlay_config.write().unwrap();
                             let mut next = c.clone();
                             next.widget_enabled = !next.widget_enabled;
+                            if next.widget_enabled {
+                                next.widget_pinned = true;
+                            }
                             next.save(&overlay_path).map(|()| *c = next)
                         };
                         if let Err(e) = outcome {
@@ -272,7 +310,6 @@ impl App {
         Ok(Self {
             p,
             update_page: Default::default(),
-            edit_widget_sync: s.widget_enabled,
             edit_polish_sync: s.polish,
             edit_backend_sync: s.backend,
             edit: s,
@@ -285,6 +322,7 @@ impl App {
             tab: 0,
             msg: String::new(),
             devices: vec![],
+            loaded_devices: false,
             tsv,
             a: String::new(),
             b: String::new(),
@@ -293,7 +331,7 @@ impl App {
             auto: os::autostart_status(),
             or_ok: os::read_key(Provider::Router).is_ok(),
             ai_ok: os::read_key(Provider::Google).is_ok(),
-            installing: Arc::new(AtomicBool::new(false)),
+            installing,
             learning: Arc::new(AtomicBool::new(false)),
             suggestions: Arc::new(Mutex::new(None)),
             busy,
@@ -357,21 +395,30 @@ impl App {
             self.active.clone(),
         );
         thread::spawn(move || {
-            note(
-                &st,
-                &ct,
-                "Проверяем локальные модели, GigaAM и доступные настройки…",
-            );
+            note(&st, &ct, "Проверяем модели и настройки…");
             let result = (|| -> Result<Settings> {
                 let before = ac.read().unwrap().clone();
                 // Credential Manager status only; secret is dropped immediately and never logged.
                 let has_router = os::read_key(Provider::Router).is_ok();
-                let available = nata_windows::overview::probe(
+                #[cfg(feature = "bundled")]
+                engine::install(&p.models, |name| {
+                    note(&st, &ct, format!("Восстанавливаю {name}…"))
+                })?;
+                let mut available = nata_windows::overview::probe(
                     &before,
                     &p.models,
                     p.config.parent().context("Нет папки настроек")?,
                     has_router,
                 );
+                if !(available.tiny || available.giga || available.whisper || available.router) {
+                    engine::install(&p.models, |name| {
+                        note(&st, &ct, format!("Загрузка TinyASR: {name}"))
+                    })?;
+                    available.tiny = engine::verified(&p.models);
+                }
+                if available.tiny {
+                    engine::Engine::load(&p.models, before.threads)?;
+                }
                 let mut guard = ac.write().unwrap();
                 anyhow::ensure!(
                     *guard == before,
@@ -386,16 +433,15 @@ impl App {
             flag.store(false, Ordering::Release);
             let msg = match result {
                 Ok(s) => format!(
-                    "Выбрано: {:?} + {:?}. {}",
-                    s.backend,
-                    s.polish,
+                    "{}. {}",
+                    nata_windows::overview::route(s.backend, s.polish),
                     if s.backend == Backend::OpenRouter {
                         "Ключ найден; доступность облачной модели не проверялась. При диктовке аудио будет отправлено в OpenRouter."
                     } else {
-                        "Локальный маршрут выбран."
+                        "Можно диктовать локально."
                     }
                 ),
-                Err(e) => format!("Автонастройка: {e}"),
+                Err(e) => format!("Автонастройка: {e:#}"),
             };
             note(&st, &ct, msg);
         });
@@ -456,65 +502,14 @@ impl App {
     fn tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         match self.tab {
             0 => {
-                ui.heading("Обзор");
-                ui.label("Откройте поле ввода в другом приложении. Нажмите хоткей, надиктуйте, нажмите ещё раз. Или мышью: большая кнопка микрофона внизу окна — после клика фокус вернётся в предыдущее окно.");
-                let st = self.state.lock().unwrap();
-                ui.strong(format!(
-                    "{}    •    {}",
-                    st.phase,
-                    self.active.read().unwrap().hotkey
-                ));
-                ui.label(&st.note);
-                ui.separator();
-                if !st.stream_text.is_empty() {
-                    ui.separator();
-                    ui.strong("Живой текст (стриминг TinyASR)");
-                    ui.label(&st.stream_text);
-                }
-                ui.label("Последняя диктовка");
-                ui.label(&st.last_meta);
-                ui.label(&st.last);
-                if !st.last.is_empty() && ui.button("Скопировать результат").clicked()
-                {
-                    ctx.copy_text(st.last.clone());
-                }
-                drop(st);
-                if ui.button("Обновить сводку").clicked() {
-                    self.state.lock().unwrap().last_meta = Self::summary(&self.p);
-                }
-                ui.separator();
-                let setup_enabled = !self.installing.load(Ordering::Acquire)
-                    && !self.busy.load(Ordering::Acquire)
-                    && self.state.lock().unwrap().phase == "Готова";
-                ui.strong("Быстрая настройка");
-                ui.label("Автонастройка сначала проверяет TinyASR, затем GigaAM. Если локальные модели недоступны, может выбрать OpenRouter по наличию ключа (будущие записи отправляются в облако). Иначе — настроенный whisper.cpp. Чистка остаётся локальной.");
-                if ui
-                    .add_enabled(
-                        setup_enabled,
-                        egui::Button::new("Настроить всё автоматически"),
-                    )
-                    .clicked()
-                {
-                    self.auto_setup(ctx);
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.hyperlink_to(
-                        "Получить ключ OpenRouter ↗",
-                        "https://openrouter.ai/settings/keys",
-                    );
-                    ui.hyperlink_to(
-                        "Получить ключ Google AI Studio ↗",
-                        "https://aistudio.google.com/apikey",
-                    );
-                });
-                ui.separator();
+                self.home(ui, ctx);
                 ui.collapsing("Сохранённые записи и восстановление", |ui|{
                     ui.label("Записи остаются на этом ПК. Повтор использует сохранённый бэкенд, включая облачный, если он был выбран.");
                     if ui.button("Обновить список").clicked() {
                         match queue::all(self.p.log.parent().unwrap()) {Ok(rows)=>self.jobs=rows.into_iter().map(|j|j.dir).collect(),Err(e)=>self.msg=e.to_string()}
                     }
                     for path in self.jobs.clone(){
-                        ui.horizontal(|ui|{
+                        ui.horizontal_wrapped(|ui|{
                             ui.label(path.file_name().unwrap_or_default().to_string_lossy().as_ref());
                             let done=path.join("result.txt").is_file();
                             if ui.add_enabled(!self.busy.load(Ordering::Acquire) && self.state.lock().unwrap().phase=="Готова",egui::Button::new(if done{"Показать текст"}else{"Повторить"})).clicked()
@@ -536,18 +531,6 @@ impl App {
                     }
                     ui.label(format!("Папка failed: {}", self.p.log.parent().unwrap().join("failed").display()));
                 });
-                ui.label("Установка загрузит проверенные TinyASR, RUPunct Small и среду ONNX. Звук и текст останутся на этом ПК.");
-                if ui
-                    .add_enabled(
-                        setup_enabled,
-                        egui::Button::new(
-                            "Установить и настроить всё локально: TinyASR + RUPunct Small (1 клик)",
-                        ),
-                    )
-                    .clicked()
-                {
-                    self.install(ctx);
-                }
             }
             1 => {
                 ui.heading("Распознавание");
@@ -576,7 +559,7 @@ impl App {
                     if ui
                         .add_enabled(
                             !self.installing.load(Ordering::Acquire),
-                            egui::Button::new("Установить / проверить локальные модели"),
+                            egui::Button::new("Установить TinyASR + RUPunct Small"),
                         )
                         .clicked()
                     {
@@ -624,7 +607,7 @@ impl App {
                     ui.text_edit_singleline(&mut self.edit.ffmpeg);
                 }
                 ui.label("Язык записи");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for l in ["ru", "en", "uk"] {
                         ui.selectable_value(&mut self.edit.language, l.into(), l);
                     }
@@ -643,6 +626,8 @@ impl App {
                     }
                 }
                 egui::ComboBox::from_id_salt("mic")
+                    .width(ui.available_width().min(460.))
+                    .truncate()
                     .selected_text(if self.edit.device.is_empty() {
                         "Системный по умолчанию"
                     } else {
@@ -659,6 +644,8 @@ impl App {
                         }
                     });
                 egui::ComboBox::from_id_salt("fallback-mic")
+                    .width(ui.available_width().min(460.))
+                    .truncate()
                     .selected_text(if self.edit.fallback_device.is_empty() {
                         "Нет резервной дорожки"
                     } else {
@@ -683,7 +670,7 @@ impl App {
                     &mut self.edit.streaming,
                     "Вводить промежуточный текст TinyASR в исходное поле",
                 );
-                ui.label("ОТДЕЛЬНАЯ ОПЦИЯ. При включении во время записи работает потоковая сессия TinyASR и черновик обновляется в исходном поддерживаемом поле и в «Обзоре». Не меняйте текст и курсор до завершения. Если проверить поле нельзя, используйте итог в «Обзоре». НАГРУЗКА НА CPU ЗАМЕТНО ВЫРАСТАЕТ: модель считается постоянно, пока идёт запись (даже в тишине). На стопе итоговый текст всё равно распознаётся обычным путём. Работает только с backend TinyASR; при GigaAM/OpenRouter предпросмотра нет.");
+                ui.label("Живой ввод повышает нагрузку на процессор. Во время записи не меняйте поле и курсор. Если вставить текст не получится, скопируйте его из обзора.");
                 ui.checkbox(&mut self.edit.boost, "Усиливать тихую запись");
                 ui.add(
                     egui::Slider::new(&mut self.edit.threshold_db, -80.0..=-5.)
@@ -782,7 +769,7 @@ impl App {
                     });
                     ui.hyperlink_to("Получить ключ", url);
                     ui.add(egui::TextEdit::singleline(k).password(true));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(!k.is_empty(), egui::Button::new("Сохранить ключ"))
                             .clicked()
@@ -813,25 +800,17 @@ impl App {
                 }
             }
             5 => {
-                ui.heading("Варианты использования");
+                ui.heading("Управление");
+                self.mouse(ui);
+                ui.strong("Горячая клавиша");
                 ui.label("Ctrl/Alt/Shift/Win + A–Z, цифра или F1–F24, например Ctrl+U или Ctrl+Alt+U. Занятая комбинация не заменит рабочую.");
                 ui.text_edit_singleline(&mut self.edit.hotkey);
                 if let Err(e) = core::parse_hotkey(&self.edit.hotkey) {
                     ui.colored_label(egui::Color32::LIGHT_RED, format!("{e}"));
                 }
-                ui.checkbox(
-                    &mut self.edit.tray_click_dictates,
-                    "Левый клик в трее начинает / останавливает диктовку",
-                );
-                ui.label("Если выключено, левый клик открывает настройки. Правый клик всегда открывает меню.");
-                ui.checkbox(
-                    &mut self.edit.floating_mic,
-                    "Плавающая кнопка микрофона поверх окон",
-                );
-                ui.label("Клик переключает запись, перетаскивание меняет положение. Поле ввода остаётся активным. Кнопка не равна виджету состояния. Примените кнопкой «Сохранить настройки».");
                 let mut v = self.auto;
                 if ui
-                    .checkbox(&mut v, "Открывать Nata в трее при входе в Windows")
+                    .checkbox(&mut v, "Открывать ДиктоКлик в трее при входе в Windows")
                     .changed()
                 {
                     let r = os::autostart(v);
@@ -841,82 +820,24 @@ impl App {
                     self.result(r, "Автозапуск обновлён");
                 }
                 ui.separator();
-                ui.checkbox(
-                    &mut self.edit.widget_enabled,
-                    "Показывать виджет состояния поверх окон",
-                );
-                ui.add_enabled_ui(self.edit.widget_enabled, |ui| {
-                    ui.checkbox(
-                        &mut self.edit.widget_pinned,
-                        "Оставлять виджет и после диктовки",
-                    );
-                });
-                ui.label("По умолчанию виджет выключен. Без закрепления виден только при записи и распознавании. Текст может попасть в трансляцию экрана. Щелчки проходят сквозь виджет. Сохраните настройки или переключите виджет правым кликом в трее.");
                 ui.label(
                     "Крестик скрывает настройки. Для завершения выберите «Выход» в меню трея.",
                 );
             }
             7 => self.update_tab(ui, ctx),
-            _ => {
-                ui.heading("Проверка");
-                if ui.button("Проверить локальные компоненты").clicked()
-                {
-                    let (s, c, p) = (self.state.clone(), ctx.clone(), self.p.clone());
-                    thread::spawn(move || {
-                        let n = recorder::devices()
-                            .map(|x| x.len().to_string())
-                            .unwrap_or_else(|e| e.to_string());
-                        let models = engine::FILES
-                            .iter()
-                            .all(|(f, l, h)| engine::verify(&p.models.join(f), *l, h).is_ok());
-                        note(
-                            &s,
-                            &c,
-                            format!(
-                                "Микрофоны WASAPI: {n}; TinyASR SHA-256: {}; GigaAM /health: {}.",
-                                if models {
-                                    "OK"
-                                } else {
-                                    "нет / повреждены"
-                                },
-                                if service::health().is_ok() {
-                                    "OK"
-                                } else {
-                                    "недоступен"
-                                }
-                            ),
-                        );
-                    });
-                }
-                ui.label(format!(
-                    "Конфиг: {}\nМодели: {}\nЖурнал: {}",
-                    self.p.config.display(),
-                    self.p.models.display(),
-                    self.p.log.display()
-                ));
-                if ui.button("Последние 20 событий").clicked() {
-                    self.history = fs::read_to_string(&self.p.log)
-                        .map(|t| t.lines().rev().take(20).collect::<Vec<_>>().join("\n"))
-                        .unwrap_or_else(|_| "Журнал пока пуст".into());
-                }
-                ui.code(&self.history);
-            }
+            _ => self.diagnostics(ui, ctx),
         }
     }
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_update(ctx);
-        let (saved_backend, saved_polish, saved_widget) = {
+        let (saved_backend, saved_polish) = {
             let a = self.active.read().unwrap();
-            (a.backend, a.polish, a.widget_enabled)
+            self.edit.widget_enabled = a.widget_enabled;
+            self.edit.widget_pinned = a.widget_pinned;
+            (a.backend, a.polish)
         };
-        if saved_widget != self.edit_widget_sync {
-            if self.edit.widget_enabled == self.edit_widget_sync {
-                self.edit.widget_enabled = saved_widget;
-            }
-            self.edit_widget_sync = saved_widget;
-        }
         if saved_backend != self.edit_backend_sync {
             if self.edit.backend == self.edit_backend_sync {
                 self.edit.backend = saved_backend;
@@ -929,107 +850,23 @@ impl eframe::App for App {
             }
             self.edit_polish_sync = saved_polish;
         }
+        if self.tab == 2 && !self.loaded_devices {
+            self.loaded_devices = true;
+            match recorder::devices() {
+                Ok(d) => self.devices = d,
+                Err(e) => self.msg = format!("Ошибка микрофона: {e:#}"),
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
-        let tabs = [
-            "Обзор",
-            "Распознавание",
-            "Звук",
-            "Чистка и обучение",
-            "API-ключи",
-            "Использование",
-            "Проверка",
-            "Обновление",
-        ];
-        if ctx.screen_rect().width() > 675. {
-            egui::SidePanel::left("nav")
-                .resizable(false)
-                .exact_width(166.)
-                .show(ctx, |ui| {
-                    ui.heading("Nata");
-                    ui.label("Голосовая диктовка");
-                    ui.separator();
-                    for (i, t) in tabs.iter().enumerate() {
-                        ui.selectable_value(&mut self.tab, i, *t);
-                    }
-                });
-        } else {
-            egui::TopBottomPanel::top("navsmall").show(ctx, |ui| {
-                egui::ComboBox::from_id_salt("section")
-                    .selected_text(tabs[self.tab])
-                    .show_ui(ui, |ui| {
-                        for (i, t) in tabs.iter().enumerate() {
-                            ui.selectable_value(&mut self.tab, i, *t);
-                        }
-                    });
-            });
-        }
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let phase = self.state.lock().unwrap().phase.clone();
-                let (label, can_click) = nata_windows::indicator::mic_button(&phase);
-                let recording = phase == "Идёт запись";
-                let fill = if recording {
-                    egui::Color32::from_rgb(150, 48, 48)
-                } else {
-                    egui::Color32::from_rgb(40, 105, 78)
-                };
-                let enabled = can_click && !self.installing.load(Ordering::Acquire);
-                let button = egui::Button::new(
-                    egui::RichText::new(label)
-                        .size(18.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(fill)
-                .min_size(egui::vec2(250.0, 42.0));
-                if ui
-                    .add_enabled(enabled, button)
-                    .on_hover_text(
-                        "Мышь: начать или остановить диктовку. Фокус вернётся в предыдущее внешнее окно.",
-                    )
-                    .clicked()
-                {
-                    let _ = self.toggle_tx.send(TrayEvent::MouseToggle);
-                }
-                ui.label(if recording {
-                    "Идёт запись — нажмите ещё раз, чтобы остановить."
-                } else if phase == "Распознавание" {
-                    "Распознавание…"
-                } else {
-                    "Можно мышью: без трёх клавиш. Хоткей тоже работает."
-                });
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.installing.load(Ordering::Acquire)
-                            && !self.busy.load(Ordering::Acquire),
-                        egui::Button::new("Сохранить настройки"),
-                    )
-                    .clicked()
-                {
-                    let r = self.save();
-                    self.result(r, "Настройки сохранены");
-                }
-                ui.label(&self.msg);
-            });
-            if self.tab != 0 {
-                ui.label(&self.state.lock().unwrap().note);
-            }
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| self.tab(ui, ctx));
-        });
+        self.draw(ctx);
     }
 }
-fn set_start_failed(p: &Paths, state: &State, settings: &Settings) {
-    let v =
-        nata_windows::overview::Summary::new(settings, 0, nata_windows::overview::Outcome::Failed);
+fn set_start_failed(p: &Paths, state: &State, settings: &Settings, outcome: Outcome) {
+    log(&p.log, &format!("start_error: {}", outcome.label()));
+    let v = nata_windows::overview::Summary::new(settings, 0, outcome);
     if v.save(&p.log.with_file_name("last-run.json")).is_err() {
         log(&p.log, "summary_save_failed");
     }
@@ -1087,18 +924,33 @@ fn work(
                     continue;
                 }
                 let s = ac.read().unwrap().clone();
+                if s.backend == Backend::TinyAsr && !s.whisper_fallback && !engine::ready(&p.models)
+                {
+                    set_start_failed(&p, &state, &s, Outcome::MissingModels);
+                    busy.store(false, Ordering::Release);
+                    note(&state, &ctx, Outcome::MissingModels.label());
+                    os::show_main_window();
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    continue;
+                }
                 let root = p.log.parent().unwrap();
                 let job = match queue::begin(root, &s) {
                     Ok(j) => j,
                     Err(e) => {
                         busy.store(false, Ordering::Release);
-                        set_start_failed(&p, &state, &s);
+                        set_start_failed(&p, &state, &s, Outcome::Storage);
                         note(&state, &ctx, e.to_string());
                         continue;
                     }
                 };
                 match Recorder::start(&s.device, &s.fallback_device, &job.dir) {
                     Ok(r) => {
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.level = 0.;
+                            st.elapsed = 0;
+                            st.note.clear();
+                        }
                         if let Some(w) = r.warning() {
                             note(&state, &ctx, w.to_owned())
                         }
@@ -1133,13 +985,13 @@ fn work(
                                 Err(e) => note(&state, &ctx, format!("Стриминг: {e:#}")),
                             }
                         }
-                        tray.tip("Nata • идёт запись");
+                        tray.tip("ДиктоКлик • идёт запись");
                         ctx.request_repaint();
                         log(&p.log, "record_start");
                     }
                     Err(e) => {
                         busy.store(false, Ordering::Release);
-                        set_start_failed(&p, &state, &s);
+                        set_start_failed(&p, &state, &s, Outcome::Microphone);
                         if !job.dir.join("primary.wav").exists() {
                             let _ = job.remove();
                         }
@@ -1150,6 +1002,12 @@ fn work(
             continue;
         }
         if pressed.is_none() {
+            if let Some((r, start, ..)) = rec.as_ref() {
+                let mut st = state.lock().unwrap();
+                st.elapsed = start.elapsed().as_secs();
+                st.level = r.level();
+                ctx.request_repaint();
+            }
             if let (Some(tx), Some((r, _, _, _, _, _))) = (stream_tx.as_ref(), rec.as_mut()) {
                 let chunk = r.drain_live(4000);
                 if !chunk.is_empty() {
@@ -1201,7 +1059,7 @@ fn work(
         busy.store(true, Ordering::Release);
         let (r, start, t, s, job, mouse) = rec.take().unwrap();
         let seconds = start.elapsed().as_secs_f32();
-        tray.tip("Nata • распознавание");
+        tray.tip("ДиктоКлик • распознавание");
         state.lock().unwrap().phase = "Распознавание".into();
         ctx.request_repaint();
         state.lock().unwrap().stream_text.clear();
@@ -1214,8 +1072,10 @@ fn work(
         }
         let audio = r.finish();
         let mut current_input = live.take();
+        let mut failure = Outcome::Audio;
         let r = (|| -> Result<(String, String)> {
             let path = audio?.select()?;
+            failure = Outcome::Recognition;
             let (text, warn) = process_job(&p, &job, &path, &ac)?;
             Ok((text, warn))
         })();
@@ -1263,11 +1123,11 @@ fn work(
                 log(&p.log, "transcription_ready");
             }
             Err(e) => {
-                let summary = nata_windows::overview::Summary::new(
-                    &s,
-                    (seconds * 1000.) as u64,
-                    nata_windows::overview::Outcome::Failed,
-                );
+                if let Some(reason) = e.downcast_ref::<Outcome>() {
+                    failure = *reason;
+                }
+                let summary =
+                    nata_windows::overview::Summary::new(&s, (seconds * 1000.) as u64, failure);
                 if summary
                     .save(&p.log.with_file_name("last-run.json"))
                     .is_err()
@@ -1280,11 +1140,11 @@ fn work(
                     st.last_meta = summary.text();
                 }
                 note(&state, &ctx, format!("Диктовка: {e:#}"));
-                log(&p.log, "transcription_error");
+                log(&p.log, &format!("transcription_error: {}", failure.label()));
             }
         }
         state.lock().unwrap().phase = "Готова".into();
-        tray.tip("Nata • готова");
+        tray.tip("ДиктоКлик • готов к записи");
         busy.store(false, Ordering::Release);
         ctx.request_repaint();
     }
@@ -1320,7 +1180,7 @@ fn process_job(
         p.log.parent().unwrap(),
         g.as_ref().map(|k| k.as_str()),
     );
-    j.finish(&text)?;
+    j.finish(&text).context(Outcome::Storage)?;
     if switch {
         let mut ac = active.write().unwrap();
         if ac.polish == Polish::Gemini && ac.learn == s.learn {

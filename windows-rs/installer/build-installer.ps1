@@ -1,5 +1,5 @@
-param(
-    [string]$Version = "0.2.0",
+﻿param(
+    [string]$Version = "0.3.0",
     [switch]$SkipBuild
 )
 $ErrorActionPreference = "Stop"
@@ -8,7 +8,13 @@ $bin = Join-Path $root "target\release"
 if (-not $SkipBuild) {
     Push-Location $root
     try {
-        cargo build --release --locked
+        $models = Join-Path $root "target\bundle-models"
+        cargo run --release --locked --example install_models -- $models
+        if ($LASTEXITCODE -ne 0) { throw "TinyASR download/verification failed" }
+        $previous = $env:DIKTOCLICK_MODELS
+        $env:DIKTOCLICK_MODELS = $models
+        try { cargo build --release --locked --features bundled }
+        finally { $env:DIKTOCLICK_MODELS = $previous }
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     } finally {
         Pop-Location
@@ -27,4 +33,4 @@ $out = Join-Path $PSScriptRoot "dist"
 New-Item -ItemType Directory -Force $out | Out-Null
 & $makensis "/DVERSION=$Version" "/DROOT=$root" "/DBIN=$bin" "/DOUTDIR=$out" (Join-Path $PSScriptRoot "installer.nsi")
 if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
-Write-Host "Готово: $(Join-Path $out "Nata-Windows-Setup-$Version.exe")"
+Write-Host "Готово: $(Join-Path $out "DiktoClick-Setup-$Version.exe")"

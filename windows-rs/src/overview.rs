@@ -58,9 +58,7 @@ pub fn probe(
     config_dir: &Path,
     router_key_exists: bool,
 ) -> Availability {
-    let tiny = engine::FILES
-        .iter()
-        .all(|(name, size, hash)| engine::verify(&models.join(name), *size, hash).is_ok());
+    let tiny = engine::verified(models);
     let giga = !tiny && service::health().is_ok();
     let whisper = local_file(&current.whisper_cli)
         && local_file(&current.whisper_model)
@@ -92,6 +90,54 @@ pub enum Outcome {
     Inserted,
     Retained,
     Failed,
+    Microphone,
+    MissingModels,
+    Audio,
+    Silence,
+    NoSpeech,
+    Recognition,
+    Storage,
+}
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+impl std::error::Error for Outcome {}
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inserted => "Текст введён",
+            Self::Retained => "Текст можно скопировать",
+            Self::Failed => "Прошлая попытка не удалась. Запустите проверку.",
+            Self::Microphone => {
+                "Нет доступа к микрофону. Проверьте устройство и разрешения Windows."
+            }
+            Self::MissingModels => "Нет файлов TinyASR. Нажмите «Настроить автоматически».",
+            Self::Audio => "Не удалось прочитать запись. Проверьте микрофон и длину записи.",
+            Self::Silence => "В записи тишина. Выберите работающий микрофон в разделе «Звук».",
+            Self::NoSpeech => "Звук есть, речь не распознана. Проверьте язык и громкость.",
+            Self::Recognition => "Сбой распознавания. Проверьте выбранный движок.",
+            Self::Storage => {
+                "Не удалось сохранить запись. Проверьте свободное место и доступ к папке."
+            }
+        }
+    }
+}
+pub fn route(b: Backend, p: Polish) -> String {
+    let backend = match b {
+        Backend::TinyAsr => "TinyASR",
+        Backend::GigaAm => "GigaAM",
+        Backend::OpenRouter => "OpenRouter",
+        Backend::Whisper => "whisper.cpp",
+    };
+    let polish = match p {
+        Polish::Off => "без чистки",
+        Polish::Rules => "локальные правила",
+        Polish::Small => "RUPunct Small",
+        Polish::Gemini => "Gemini",
+    };
+    format!("Распознавание: {backend}  ·  Текст: {polish}")
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -126,16 +172,11 @@ impl Summary {
             3600..=86399 => format!("{} ч назад", elapsed / 3600),
             _ => format!("{} дн назад", elapsed / 86400),
         };
-        let outcome = match self.outcome {
-            Outcome::Inserted => "Введено",
-            Outcome::Retained => "Итог оставлен для копирования",
-            Outcome::Failed => "Ошибка",
-        };
         format!(
-            "{age} · {:?} · {:?} · {:.1} с · {outcome}",
-            self.backend,
-            self.polish,
-            self.duration_ms as f64 / 1000.
+            "{}  ·  {age}  ·  {:.1} с\n{}",
+            self.outcome.label(),
+            self.duration_ms as f64 / 1000.,
+            route(self.backend, self.polish)
         )
     }
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -160,6 +201,26 @@ impl Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mouse_options_do_not_commit_other_edits() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"schema":1,"tray_click_dictates":false,"floating_position":[-1200,5]}"#,
+        )
+        .unwrap();
+        assert!(!s.tray_click_dictates);
+        let draft = Settings {
+            hotkey: "invalid".into(),
+            widget_pinned: true,
+            widget_enabled: true,
+            ..Default::default()
+        };
+        s.apply_mouse(&draft, false);
+        assert!(s.tray_click_dictates && s.widget_pinned && s.widget_enabled);
+        assert_eq!(s.floating_position, Some([-1200, 5]));
+        s.validate().unwrap();
+        s.apply_mouse(&draft, true);
+        assert!(s.floating_mic && s.floating_position.is_none());
+    }
     #[test]
     fn deterministic_selection_preserves_other_settings() {
         let s = Settings {

@@ -131,6 +131,7 @@ pub fn transcribe(
     let mut tiny: Option<Engine> = None;
     let mut result = String::new();
     let mut used_whisper = s.backend == Backend::Whisper;
+    let mut audible = false;
     for part in chunks {
         let mut pcm = part?;
         if pcm.is_empty() {
@@ -140,6 +141,7 @@ pub fn transcribe(
         if pcm.iter().map(|x| x.abs()).fold(0., f32::max) <= 0.0001 {
             continue;
         }
+        audible = true;
         core::boost(&mut pcm, s);
         let one = (|| -> Result<String> {
             if used_whisper {
@@ -187,7 +189,11 @@ pub fn transcribe(
         }
     }
     if result.is_empty() {
-        bail!("Речь не распознана; исходная запись сохранена")
+        bail!(if audible {
+            crate::overview::Outcome::NoSpeech
+        } else {
+            crate::overview::Outcome::Silence
+        })
     }
     Ok(result)
 }
@@ -205,7 +211,7 @@ mod tests {
             ..Settings::default()
         };
         let e = transcribe(&p, &s, d.path(), None).unwrap_err().to_string();
-        assert!(e.contains("Речь не распознана"));
+        assert!(e.contains("тишина"));
     }
     #[test]
     fn explicit_whisper_missing_executable() {
@@ -256,7 +262,9 @@ mod tests {
         let executable = d.path().join("fake whisper-cli.exe");
         let model = d.path().join("fake model.ggml");
         fs::write(&model, b"fixture only").unwrap();
-        fs::write(&executable, r#"#!/usr/bin/env python3
+        fs::write(
+            &executable,
+            r#"#!/usr/bin/env python3
 import sys, pathlib, wave
 a = sys.argv[1:]
 assert a[0] == '-m' and pathlib.Path(a[1]).name == 'fake model.ggml'
@@ -271,10 +279,15 @@ with wave.open(a[3]) as wav:
     assert 20_000 <= n <= 96_000, n
     text = 'первый' if n > 65_000 else 'второй'
 pathlib.Path(a[9] + '.txt').write_text(text, encoding='utf-8')
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let ffmpeg = if Path::new("/usr/bin/ffmpeg").is_file() { "/usr/bin/ffmpeg" } else {
-            eprintln!("Не найден /usr/bin/ffmpeg: пропуск интеграционного сценария"); return;
+        let ffmpeg = if Path::new("/usr/bin/ffmpeg").is_file() {
+            "/usr/bin/ffmpeg"
+        } else {
+            eprintln!("Не найден /usr/bin/ffmpeg: пропуск интеграционного сценария");
+            return;
         };
         let pcm: Vec<f32> = (0..96_000)
             .map(|n| ((n as f32) * 2.0 * std::f32::consts::PI * 440.0 / 16_000.0).sin() * 0.1)
@@ -290,7 +303,9 @@ pathlib.Path(a[9] + '.txt').write_text(text, encoding='utf-8')
             whisper_filter: true,
             ..Settings::default()
         };
-        assert_eq!(transcribe(&wav, &s, d.path(), None).unwrap(), "первый второй");
+        assert_eq!(
+            transcribe(&wav, &s, d.path(), None).unwrap(),
+            "первый второй"
+        );
     }
-
 }

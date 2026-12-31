@@ -141,7 +141,9 @@ fn choose_asset(assets: &[Asset], version: &str) -> Option<Asset> {
         .find(|a| a.name == "nata-windows.exe")
         .or_else(|| {
             let target = format!("Nata-Windows-Setup-{version}.exe");
-            assets.iter().find(|a| a.name == target)
+            assets
+                .iter()
+                .find(|a| a.name == target || a.name == format!("DiktoClick-Setup-{version}.exe"))
         })
         .cloned()
 }
@@ -151,8 +153,8 @@ fn parse_release(data: &[u8], current: &str) -> Result<Release, String> {
     if r.draft || r.prerelease {
         return Err("GitHub вернул не опубликованный стабильный релиз".into());
     }
-    let v = Version::parse(&r.tag_name).ok_or("Тег релиза не соответствует версии Nata")?;
-    let cur = Version::parse(current).ok_or("Не удалось определить текущую версию Nata")?;
+    let v = Version::parse(&r.tag_name).ok_or("Тег релиза не соответствует версии ДиктоКлик")?;
+    let cur = Version::parse(current).ok_or("Не удалось определить текущую версию ДиктоКлик")?;
     let version = v.label();
     let mut names = std::collections::HashSet::new();
     if r.assets
@@ -478,7 +480,8 @@ pub fn download(r: &Release, root: &Path, _allow_unsigned: bool) -> Result<Downl
     if v.label() != r.version {
         return Err("Несогласованная версия релиза".into());
     }
-    let installer = a.name == format!("Nata-Windows-Setup-{}.exe", r.version);
+    let installer = a.name == format!("Nata-Windows-Setup-{}.exe", r.version)
+        || a.name == format!("DiktoClick-Setup-{}.exe", r.version);
     if a.name != "nata-windows.exe" && !installer {
         return Err("Неподдерживаемый тип файла обновления".into());
     }
@@ -548,6 +551,17 @@ mod tests {
         assert!(v("0.2.0-rc.10") > v("0.2.0-rc.2"));
         assert!(Version::parse("../../x").is_none());
         assert!(Version::parse("0.02.0").is_none());
+    }
+    #[test]
+    fn renamed_setup_is_a_fallback() {
+        let installer = asset("DiktoClick-Setup-0.3.0.exe", "a");
+        assert_eq!(
+            choose_asset(std::slice::from_ref(&installer), "0.3.0")
+                .unwrap()
+                .name,
+            installer.name
+        );
+        assert!(choose_asset(&[installer], "0.3.1").is_none());
     }
     #[test]
     fn assets_and_release() {

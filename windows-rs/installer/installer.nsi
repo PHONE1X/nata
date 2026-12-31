@@ -3,7 +3,7 @@
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-!define VERSION "0.2.0"
+!define VERSION "0.3.0"
 !endif
 !ifndef ROOT
 !define ROOT ".."
@@ -15,39 +15,41 @@
 !define OUTDIR "dist"
 !endif
 
-Name "Nata — голосовая диктовка"
-OutFile "${OUTDIR}\Nata-Windows-Setup-${VERSION}.exe"
+Name "ДиктоКлик — голосовая диктовка"
+OutFile "${OUTDIR}\DiktoClick-Setup-${VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\Nata"
 InstallDirRegKey HKCU "Software\Nata" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "Nata ${VERSION}"
+BrandingText "DiktoClick ${VERSION}"
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey /LANG=1049 "ProductName" "Nata"
-VIAddVersionKey /LANG=1049 "FileDescription" "Установщик Nata — голосовой диктовки для Windows"
+VIAddVersionKey /LANG=1049 "ProductName" "DiktoClick"
+VIAddVersionKey /LANG=1049 "FileDescription" "Установщик ДиктоКлик — голосовой диктовки для Windows"
 VIAddVersionKey /LANG=1049 "CompanyName" "PHONE1X"
 VIAddVersionKey /LANG=1049 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=1049 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1049 "LegalCopyright" "GPL-3.0-or-later / MIT"
 
+!define MUI_ICON "${ROOT}\assets\mic.ico"
+!define MUI_UNICON "${ROOT}\assets\mic.ico"
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TITLE "Установка Nata — голосовой диктовки"
-!define MUI_WELCOMEPAGE_TEXT "Nata печатает вашу речь в активное окно Windows по горячей клавише Ctrl+Alt+U.$\r$\n$\r$\nУстановка не требует прав администратора и не меняет системные файлы. После первого запуска нажмите в окне программы кнопку «Установить TinyASR + RUPunct и настроить всё» (нужен интернет).$\r$\n$\r$\nНажмите «Далее», чтобы продолжить."
+!define MUI_WELCOMEPAGE_TITLE "Установка ДиктоКлик — голосовой диктовки"
+!define MUI_WELCOMEPAGE_TEXT "ДиктоКлик печатает вашу речь в активное поле ввода. Распознавание TinyASR уже включено в установщик и работает без интернета.$\r$\n$\r$\nЕсли используется предыдущая версия, закройте её через правый клик в трее → Выход. Права администратора не нужны."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\nata-windows.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Запустить Nata сейчас"
-!define MUI_FINISHPAGE_TEXT "Nata установлена.$\r$\n$\r$\nНажмите Ctrl+Alt+U, чтобы начать диктовку, и ещё раз — чтобы остановить.$\r$\nПри первом запуске установите компоненты распознавания одной кнопкой в окне программы."
+!define MUI_FINISHPAGE_RUN_TEXT "Запустить ДиктоКлик сейчас"
+!define MUI_FINISHPAGE_TEXT "ДиктоКлик установлен.$\r$\n$\r$\nОткройте Блокнот. Нажмите Ctrl+Alt+U, скажите фразу и нажмите ещё раз. Управление мышью доступно в разделе «Управление»."
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
 !insertmacro MUI_LANGUAGE "English"
 
-Section "Nata" SecMain
+Section "ДиктоКлик" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
   File "/oname=nata-windows.exe" "${BIN}\nata-windows.exe"
@@ -58,13 +60,20 @@ Section "Nata" SecMain
   File "/oname=LICENSE-Nata" "${ROOT}\LICENSE-Nata"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  CreateDirectory "$SMPROGRAMS\Nata"
-  CreateShortcut "$SMPROGRAMS\Nata\Nata.lnk" "$INSTDIR\nata-windows.exe"
-  CreateShortcut "$SMPROGRAMS\Nata\Удалить Nata.lnk" "$INSTDIR\uninstall.exe"
-  CreateShortcut "$DESKTOP\Nata.lnk" "$INSTDIR\nata-windows.exe"
+  ReadRegStr $0 HKCU "Software\Nata" "InstallDir"
+  ${If} $0 == $INSTDIR
+    Delete "$DESKTOP\Nata.lnk"
+    Delete "$SMPROGRAMS\Nata\Nata.lnk"
+    Delete "$SMPROGRAMS\Nata\Удалить Nata.lnk"
+    RMDir "$SMPROGRAMS\Nata"
+  ${EndIf}
+  CreateDirectory "$SMPROGRAMS\ДиктоКлик"
+  CreateShortcut "$SMPROGRAMS\ДиктоКлик\ДиктоКлик.lnk" "$INSTDIR\nata-windows.exe"
+  CreateShortcut "$SMPROGRAMS\ДиктоКлик\Удалить ДиктоКлик.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortcut "$DESKTOP\ДиктоКлик.lnk" "$INSTDIR\nata-windows.exe"
 
   WriteRegStr HKCU "Software\Nata" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nata" "DisplayName" "Nata — голосовая диктовка"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nata" "DisplayName" "ДиктоКлик — голосовая диктовка"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nata" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nata" "Publisher" "PHONE1X"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nata" "InstallLocation" "$INSTDIR"
@@ -75,10 +84,10 @@ Section "Nata" SecMain
 SectionEnd
 
 Section "Uninstall"
-  Delete "$DESKTOP\Nata.lnk"
-  Delete "$SMPROGRAMS\Nata\Nata.lnk"
-  Delete "$SMPROGRAMS\Nata\Удалить Nata.lnk"
-  RMDir "$SMPROGRAMS\Nata"
+  Delete "$DESKTOP\ДиктоКлик.lnk"
+  Delete "$SMPROGRAMS\ДиктоКлик\ДиктоКлик.lnk"
+  Delete "$SMPROGRAMS\ДиктоКлик\Удалить ДиктоКлик.lnk"
+  RMDir "$SMPROGRAMS\ДиктоКлик"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "NataDictation"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nata"
   DeleteRegKey HKCU "Software\Nata"
@@ -90,7 +99,8 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE-Nata"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
-  MessageBox MB_YESNO|MB_ICONQUESTION "Удалить также модели, настройки и сохранённые записи Nata в %APPDATA%\Nata и %LOCALAPPDATA%\Nata?" IDNO +2
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Удалить также модели, настройки и сохранённые записи ДиктоКлик в %APPDATA%\Nata и %LOCALAPPDATA%\Nata?" /SD IDNO IDNO keepData
   RMDir /r "$APPDATA\Nata"
   RMDir /r "$LOCALAPPDATA\Nata"
+  keepData:
 SectionEnd

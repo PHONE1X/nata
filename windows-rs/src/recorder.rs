@@ -51,12 +51,32 @@ fn resolve(h: &cpal::Host, name: &str) -> Result<(Device, bool)> {
     };
     Ok((d, false))
 }
+pub fn describe(name: &str) -> Result<String> {
+    let (d, loopback) = resolve(&host()?, name)?;
+    let cfg = if loopback {
+        d.default_output_config()?
+    } else {
+        d.default_input_config()?
+    };
+    Ok(format!(
+        "{}: {} · {} Гц, {} канал(а)",
+        if loopback {
+            "Звук компьютера"
+        } else {
+            "Микрофон"
+        },
+        d.name()?,
+        cfg.sample_rate().0,
+        cfg.channels()
+    ))
+}
 struct Track {
     stream: Option<Stream>,
     writer: Option<JoinHandle<Result<()>>>,
     path: PathBuf,
     bad: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
+    peak: Arc<AtomicU64>,
     rate: u32,
 }
 impl Track {
@@ -79,6 +99,8 @@ impl Track {
         let sink = WavSink::create(&path)?;
         let running = bad.clone();
         let counter = frames.clone();
+        let peak = Arc::new(AtomicU64::new(0));
+        let meter = peak.clone();
         let marker = path.with_extension("error");
         let writer = thread::Builder::new()
             .name("nata-wav-writer".into())
@@ -94,6 +116,8 @@ impl Track {
                             Ok(block) => {
                                 let mut pcm =
                                     Vec::with_capacity(block.len() * 16000 / rate as usize + 2);
+                                let max = block.iter().map(|x| x.abs()).fold(0., f32::max);
+                                meter.fetch_max((max * 65536.) as u64, Ordering::Relaxed);
                                 resampler.append(&block, &mut pcm);
                                 counter.store(sink.append(&pcm)?, Ordering::Release);
                             }
@@ -117,6 +141,7 @@ impl Track {
             path,
             bad,
             frames,
+            peak,
             rate,
         };
         let stream = match fmt {
@@ -208,6 +233,10 @@ impl Recorder {
             sent: 0,
             warning,
         })
+    }
+    pub fn level(&self) -> f32 {
+        let peak = self.primary.peak.swap(0, Ordering::Relaxed) as f32 / 65536.;
+        (1. + peak.log10() / 3.).clamp(0., 1.)
     }
     pub fn warning(&self) -> Option<&str> {
         self.warning.as_deref()

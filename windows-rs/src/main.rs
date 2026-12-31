@@ -50,6 +50,10 @@ fn run_cli(mode: Mode) -> anyhow::Result<()> {
     let settings_path = config.join("config.json");
     let s = Settings::load(&settings_path)?;
     let models = state.join("models");
+    #[cfg(feature = "bundled")]
+    if s.backend == Backend::TinyAsr || matches!(mode, Mode::Serve | Mode::RetryFailed) {
+        nata_windows::engine::install(&models, |_| {})?;
+    }
     let polish = |raw: &str, settings: &Settings| {
         let google = if settings.polish == Polish::Gemini {
             read_key(Provider::Google).ok()
@@ -168,7 +172,7 @@ fn main() {
             Ok(())
         }
         Mode::Version => {
-            println!("nata-windows {}", env!("CARGO_PKG_VERSION"));
+            println!("DiktoClick {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         m => run_cli(m),
