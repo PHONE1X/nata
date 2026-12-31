@@ -100,7 +100,7 @@ end
 
 function wd_flow_main
     while true
-        set -l pick (ui_menu "Nata — настройка" \
+        set -l pick (ui_menu "ДиктоКлик — настройка" \
             test "Проверка установки" \
             keys "API-ключи" \
             stt "Распознавание речи (локально / облако)" \

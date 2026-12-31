@@ -131,7 +131,7 @@ function wd_wm_previous_window
     hyprctl clients -j 2>/dev/null | jq -r '
         [.[] | select((.focusHistoryID // 0) > 0)
              | select((((.class // "") | ascii_downcase) | test("nata|whisper-dictate")) | not)
-             | select(((.title // "") | test("Настройки Nata|Nata · Диктовка|Nata · голосовая диктовка")) | not)]
+             | select(((.title // "") | test("Настройки (Nata|ДиктоКлик)|(Nata|ДиктоКлик) · (Диктовка|голосовая диктовка|живой текст)")) | not)]
         | sort_by(.focusHistoryID) | first // empty
         | [(.address // ""), (.title // ""), (.class // "")] | @tsv' 2>/dev/null
 end
@@ -2438,7 +2438,7 @@ function dictate_start
     # туда фокус — иначе живой текст и итог ушли бы в настройки.
     if test "$DICTATE_UI_TOGGLE" = 1; and test -n "$win"
         set -l lclass (string lower -- "$class")
-        if string match -q '*nata*' -- "$lclass"; or string match -q '*whisper-dictate*' -- "$lclass"; or string match -q '*Настройки Nata*' -- "$title"; or string match -q '*Nata · Диктовка*' -- "$title"
+        if string match -q '*nata*' -- "$lclass"; or string match -q '*whisper-dictate*' -- "$lclass"; or string match -q '*Настройки ДиктоКлик*' -- "$title"; or string match -q '*ДиктоКлик · *' -- "$title"; or string match -q '*Настройки Nata*' -- "$title"; or string match -q '*Nata · Диктовка*' -- "$title"
             set -l prev (wd_wm_previous_window)
             if test -n "$prev"
                 set -l pp (string split \t -- "$prev")
