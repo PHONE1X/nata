@@ -719,7 +719,7 @@ pub fn log_tail() -> Result<String, String> {
         .take(200)
         .collect();
     if tail.is_empty() {
-        return Ok("Нет строк журнала Nata в распознанном формате".into());
+        return Ok("Нет строк журнала ДиктоКлик в распознанном формате".into());
     }
     Ok(screened(
         &tail.into_iter().rev().collect::<Vec<_>>().join("\n"),

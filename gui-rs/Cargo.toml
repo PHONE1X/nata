@@ -3,7 +3,7 @@ name = "nata-settings"
 version = "0.1.1"
 edition = "2021"
 rust-version = "1.100"
-description = "Нативные настройки голосовой диктовки Nata"
+description = "Нативные настройки голосовой диктовки ДиктоКлик"
 license = "MIT"
 publish = false
 

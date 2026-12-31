@@ -4,7 +4,7 @@
 pkgname=nata
 pkgver=0.1.1
 pkgrel=7
-pkgdesc='Nata: Russian voice dictation for Wayland (local TinyASR/GigaAM, Gemini/rules polish, Rust GUI)'
+pkgdesc='DiktoClick: Russian voice dictation for Wayland (local TinyASR/GigaAM, Gemini/rules polish, Rust GUI)'
 arch=(x86_64) # Пакет содержит нативный ELF; другие архитектуры — после CI.
 url='https://github.com/PHONE1X/nata'
 license=(MIT)
