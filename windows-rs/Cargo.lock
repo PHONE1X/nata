@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "nata-windows"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1789,6 +1789,7 @@ dependencies = [
  "eframe",
  "flate2",
  "ort",
+ "raw-window-handle",
  "regex",
  "reqwest",
  "serde",

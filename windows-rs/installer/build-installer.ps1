@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.3.0",
+    [string]$Version = "0.3.1",
     [switch]$SkipBuild
 )
 $ErrorActionPreference = "Stop"
@@ -33,4 +33,4 @@ $out = Join-Path $PSScriptRoot "dist"
 New-Item -ItemType Directory -Force $out | Out-Null
 & $makensis "/DVERSION=$Version" "/DROOT=$root" "/DBIN=$bin" "/DOUTDIR=$out" (Join-Path $PSScriptRoot "installer.nsi")
 if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
-Write-Host "Готово: $(Join-Path $out "DiktoClick-Setup-$Version.exe")"
+Write-Host "Готово: $(Join-Path $out "Voxline-Setup-$Version.exe")"

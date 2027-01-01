@@ -68,6 +68,9 @@ fn log(p: &Path, event: &str) {
 }
 #[derive(Default)]
 struct Status {
+    reopen: bool,
+    open_update: bool,
+    available: Option<nata_windows::updater::Release>,
     level: f32,
     elapsed: u64,
     checking: bool,
@@ -85,17 +88,19 @@ fn note(s: &State, ctx: &egui::Context, msg: impl Into<String>) {
     ctx.request_repaint();
 }
 pub fn run() -> Result<()> {
-    let _instance = os::Instance::new()?;
+    let hide = env::args().skip(1).any(|s| s == "--tray");
+    let Some(_instance) = os::Instance::desktop(hide)? else {
+        return Ok(());
+    };
     let p = Paths::new()?;
     let settings = Settings::load(&p.config)?;
     // Захватываем последнее внешнее окно ещё до показа окна Nata: кнопка
     // микрофона мышью должна вставлять текст туда, где пользователь был до
     // клика, а не в само окно настроек.
     let last_target = os::start_last_target_tracker();
-    let hide = env::args().skip(1).any(|s| s == "--tray");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ДиктоКлик · Диктовка")
+            .with_title("Voxline · Диктовка")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
                 "../assets/mic.png"
             ))?)
@@ -105,9 +110,12 @@ pub fn run() -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "ДиктоКлик · Диктовка",
+        "Voxline · Диктовка",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, p, settings, last_target)?))),
+        Box::new(move |cc| {
+            os::remember_root(cc)?;
+            Ok(Box::new(App::new(&cc.egui_ctx, p, settings, last_target)?))
+        }),
     )
     .map_err(|e| anyhow!("{e}"))
 }
@@ -283,7 +291,15 @@ impl App {
                         }
                         ct.request_repaint();
                     }
-                    TrayEvent::Show => {
+                    TrayEvent::Show | TrayEvent::ShowUpdate => {
+                        if qt.load(Ordering::Acquire) {
+                            break;
+                        }
+                        {
+                            let mut status = st.lock().unwrap();
+                            status.reopen = true;
+                            status.open_update |= matches!(ev, TrayEvent::ShowUpdate);
+                        }
                         os::show_main_window();
                         ct.send_viewport_cmd(ViewportCommand::Visible(true));
                         ct.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -292,6 +308,7 @@ impl App {
                     }
                     TrayEvent::Quit => {
                         qt.store(true, Ordering::SeqCst);
+                        os::show_main_window();
                         ct.send_viewport_cmd(ViewportCommand::Visible(true));
                         ct.send_viewport_cmd(ViewportCommand::Close);
                         ct.request_repaint();
@@ -307,9 +324,15 @@ impl App {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
+        let update_page = update_screen::UpdatePage::watch(
+            ctx.clone(),
+            state.clone(),
+            tray.clone(),
+            p.log.with_file_name("last-update-notice"),
+        );
         Ok(Self {
             p,
-            update_page: Default::default(),
+            update_page,
             edit_polish_sync: s.polish,
             edit_backend_sync: s.backend,
             edit: s,
@@ -810,7 +833,7 @@ impl App {
                 }
                 let mut v = self.auto;
                 if ui
-                    .checkbox(&mut v, "Открывать ДиктоКлик в трее при входе в Windows")
+                    .checkbox(&mut v, "Открывать Voxline в трее при входе в Windows")
                     .changed()
                 {
                     let r = os::autostart(v);
@@ -832,6 +855,16 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_update(ctx);
+        let (reopen, updates) = {
+            let mut s = self.state.lock().unwrap();
+            (
+                std::mem::take(&mut s.reopen),
+                std::mem::take(&mut s.open_update),
+            )
+        };
+        if updates {
+            self.tab = 7;
+        }
         let (saved_backend, saved_polish) = {
             let a = self.active.read().unwrap();
             self.edit.widget_enabled = a.widget_enabled;
@@ -859,7 +892,14 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if !reopen {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+        }
+        if reopen && !self.quit.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
         self.draw(ctx);
     }
@@ -985,7 +1025,7 @@ fn work(
                                 Err(e) => note(&state, &ctx, format!("Стриминг: {e:#}")),
                             }
                         }
-                        tray.tip("ДиктоКлик • идёт запись");
+                        tray.tip("Voxline • идёт запись");
                         ctx.request_repaint();
                         log(&p.log, "record_start");
                     }
@@ -1059,7 +1099,7 @@ fn work(
         busy.store(true, Ordering::Release);
         let (r, start, t, s, job, mouse) = rec.take().unwrap();
         let seconds = start.elapsed().as_secs_f32();
-        tray.tip("ДиктоКлик • распознавание");
+        tray.tip("Voxline • распознавание");
         state.lock().unwrap().phase = "Распознавание".into();
         ctx.request_repaint();
         state.lock().unwrap().stream_text.clear();
@@ -1144,7 +1184,7 @@ fn work(
             }
         }
         state.lock().unwrap().phase = "Готова".into();
-        tray.tip("ДиктоКлик • готов к записи");
+        tray.tip("Voxline • готов к записи");
         busy.store(false, Ordering::Release);
         ctx.request_repaint();
     }

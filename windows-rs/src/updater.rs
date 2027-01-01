@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-const API: &str = "https://api.github.com/repos/PHONE1X/nata/releases/latest";
+const API: &str = "https://api.github.com/repos/PHONE1X/voxline/releases/latest";
 const MAX_EXE: u64 = 256 * 1024 * 1024;
 const MAX_JSON: u64 = 1024 * 1024;
 const MAX_SUMS: u64 = 64 * 1024;
@@ -127,6 +127,30 @@ pub struct Release {
     pub selected: Option<Asset>,
     pub newer: bool,
 }
+impl Release {
+    /// Only advertise actionable stable releases from the current repository.
+    pub fn available(&self) -> bool {
+        self.newer
+            && Version::parse(&self.tag).is_some_and(|v| v.pre.is_empty())
+            && self.selected.as_ref().is_some_and(|a| {
+                (512..=MAX_EXE).contains(&a.size) && initial_asset_url(&self.tag, a).is_ok()
+            })
+    }
+    pub fn notify_once(&self, marker: &Path, notify: impl FnOnce(&str) -> bool) -> bool {
+        if !self.available() || fs::read_to_string(marker).is_ok_and(|s| s == self.tag) {
+            return false;
+        }
+        if !notify(&self.version) {
+            return false;
+        }
+        if crate::core::atomic(marker, self.tag.as_bytes()).is_err() {
+            eprintln!(
+                "Не удалось запомнить уведомление Voxline. После перезапуска оно может повториться."
+            );
+        }
+        true
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Downloaded {
     pub path: PathBuf,
@@ -143,7 +167,7 @@ fn choose_asset(assets: &[Asset], version: &str) -> Option<Asset> {
             let target = format!("Nata-Windows-Setup-{version}.exe");
             assets
                 .iter()
-                .find(|a| a.name == target || a.name == format!("DiktoClick-Setup-{version}.exe"))
+                .find(|a| a.name == target || a.name == format!("Voxline-Setup-{version}.exe"))
         })
         .cloned()
 }
@@ -153,8 +177,8 @@ fn parse_release(data: &[u8], current: &str) -> Result<Release, String> {
     if r.draft || r.prerelease {
         return Err("GitHub вернул не опубликованный стабильный релиз".into());
     }
-    let v = Version::parse(&r.tag_name).ok_or("Тег релиза не соответствует версии ДиктоКлик")?;
-    let cur = Version::parse(current).ok_or("Не удалось определить текущую версию ДиктоКлик")?;
+    let v = Version::parse(&r.tag_name).ok_or("Тег релиза не соответствует версии Voxline")?;
+    let cur = Version::parse(current).ok_or("Не удалось определить текущую версию Voxline")?;
     let version = v.label();
     let mut names = std::collections::HashSet::new();
     if r.assets
@@ -194,13 +218,13 @@ fn initial_asset_url(tag: &str, a: &Asset) -> Result<Url, String> {
         return Err("Недопустимое имя файла релиза".into());
     }
     let u = Url::parse(&a.browser_download_url).map_err(|_| "Недопустимый URL файла релиза")?;
-    let expected = format!("/PHONE1X/nata/releases/download/{}/{}", tag, a.name);
+    let expected = format!("/PHONE1X/voxline/releases/download/{}/{}", tag, a.name);
     if !strict_https(&u)
         || u.host_str() != Some("github.com")
         || u.path() != expected
         || u.query().is_some()
     {
-        return Err("Файл релиза не принадлежит PHONE1X/nata".into());
+        return Err("Файл релиза не принадлежит PHONE1X/voxline".into());
     }
     Ok(u)
 }
@@ -220,7 +244,7 @@ fn redirect_allowed(initial: &Url, u: &Url) -> bool {
 }
 fn client() -> Result<Client, String> {
     Client::builder()
-        .user_agent(concat!("Nata-Windows/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Voxline/", env!("CARGO_PKG_VERSION")))
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(150))
@@ -481,7 +505,7 @@ pub fn download(r: &Release, root: &Path, _allow_unsigned: bool) -> Result<Downl
         return Err("Несогласованная версия релиза".into());
     }
     let installer = a.name == format!("Nata-Windows-Setup-{}.exe", r.version)
-        || a.name == format!("DiktoClick-Setup-{}.exe", r.version);
+        || a.name == format!("Voxline-Setup-{}.exe", r.version);
     if a.name != "nata-windows.exe" && !installer {
         return Err("Неподдерживаемый тип файла обновления".into());
     }
@@ -553,8 +577,26 @@ mod tests {
         assert!(Version::parse("0.02.0").is_none());
     }
     #[test]
+    fn notice_requires_newer_stable_asset_and_is_remembered_after_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("last");
+        let data=br#"{"tag_name":"v0.4.0","draft":false,"prerelease":false,"assets":[{"name":"nata-windows.exe","size":4096,"browser_download_url":"https://github.com/PHONE1X/voxline/releases/download/v0.4.0/nata-windows.exe"}]}"#;
+        assert!(!parse_release(data, "0.4.0").unwrap().available());
+        let mut r = parse_release(data, "0.3.1").unwrap();
+        assert!(!r.notify_once(&marker, |_| false));
+        assert!(!marker.exists());
+        assert!(r.notify_once(&marker, |version| version == "0.4.0"));
+        assert!(!r.notify_once(&marker, |_| panic!("duplicate notification")));
+        assert!(r.available()); // independent in-app banner persists
+        r.selected.as_mut().unwrap().browser_download_url =
+            "https://github.com/PHONE1X/nata/releases/download/v0.4.0/nata-windows.exe".into();
+        assert!(!r.available());
+        r.selected = None;
+        assert!(!r.available());
+    }
+    #[test]
     fn renamed_setup_is_a_fallback() {
-        let installer = asset("DiktoClick-Setup-0.3.0.exe", "a");
+        let installer = asset("Voxline-Setup-0.3.0.exe", "a");
         assert_eq!(
             choose_asset(std::slice::from_ref(&installer), "0.3.0")
                 .unwrap()
@@ -583,14 +625,14 @@ mod tests {
     fn urls() {
         let ok = asset(
             "nata-windows.exe",
-            "https://github.com/PHONE1X/nata/releases/download/v0.2.0/nata-windows.exe",
+            "https://github.com/PHONE1X/voxline/releases/download/v0.2.0/nata-windows.exe",
         );
         let initial = initial_asset_url("v0.2.0", &ok).unwrap();
         for bad in [
-            "https://evil.github.com/PHONE1X/nata/releases/download/v0.2.0/nata-windows.exe",
-            "http://github.com/PHONE1X/nata/releases/download/v0.2.0/nata-windows.exe",
-            "https://github.com/OTHER/nata/releases/download/v0.2.0/nata-windows.exe",
-            "https://foo@github.com/PHONE1X/nata/releases/download/v0.2.0/nata-windows.exe",
+            "https://evil.github.com/PHONE1X/voxline/releases/download/v0.2.0/nata-windows.exe",
+            "http://github.com/PHONE1X/voxline/releases/download/v0.2.0/nata-windows.exe",
+            "https://github.com/OTHER/voxline/releases/download/v0.2.0/nata-windows.exe",
+            "https://foo@github.com/PHONE1X/voxline/releases/download/v0.2.0/nata-windows.exe",
         ] {
             assert!(initial_asset_url("v0.2.0", &asset("nata-windows.exe", bad)).is_err());
         }

@@ -198,7 +198,7 @@ fn navigation(ctx: &egui::Context, tab: &mut usize) -> egui::Rect {
                     }
                 }
                 ui.label(
-                    RichText::new("ДиктоКлик")
+                    RichText::new("Voxline")
                         .strong()
                         .size(if compact { 16. } else { 18. }),
                 );
@@ -375,6 +375,7 @@ impl App {
                         ui.set_max_width(width);
                         ui.spacing_mut().text_edit_width = (width - 12.).min(480.);
                         ui.spacing_mut().slider_width = (width * 0.34).min(178.);
+                        self.update_banner(ui);
                         if !note.is_empty() && (self.tab != 0 || installing) {
                             ui.colored_label(if installing { MINT } else { SOFT }, &note);
                         }

@@ -16,7 +16,10 @@ use windows_sys::Win32::{
     Security::Credentials::*,
     System::{
         LibraryLoader::GetModuleHandleW,
-        Threading::{CreateMutexW, GetCurrentProcessId},
+        Threading::{
+            CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcessId, OpenEventW,
+            SetEvent, WaitForSingleObject,
+        },
     },
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -24,16 +27,38 @@ use zeroize::Zeroizing;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
+const HOST: &str = "VoxlineNotificationHost_27DA5F7A";
+const ACTIVATE: &str = "Local\\Voxline_Show_27DA5F7A";
+static ROOT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn remember_root(window: &impl raw_window_handle::HasWindowHandle) -> Result<()> {
+    let handle = window
+        .window_handle()
+        .map_err(|_| anyhow::anyhow!("Windows не передала дескриптор окна Voxline"))?;
+    if let raw_window_handle::RawWindowHandle::Win32(w) = handle.as_raw() {
+        ROOT.store(w.hwnd.get(), std::sync::atomic::Ordering::Release);
+        return Ok(());
+    }
+    bail!("Нет окна Win32")
+}
+// Repaint alone is insufficient: winit may suspend painting while the root is hidden.
 pub fn show_main_window() {
     unsafe {
-        let w = FindWindowW(null(), wide("ДиктоКлик · Диктовка").as_ptr());
+        let w = ROOT.load(std::sync::atomic::Ordering::Acquire) as HWND;
         if !w.is_null() {
             let mut pid = 0;
             GetWindowThreadProcessId(w, &mut pid);
             if pid == GetCurrentProcessId() {
-                ShowWindow(w, SW_RESTORE);
-                ShowWindow(w, SW_SHOW);
+                ShowWindowAsync(
+                    w,
+                    if IsIconic(w) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
                 SetForegroundWindow(w);
+                PostMessageW(w, WM_NULL, 0, 0);
             }
         }
     }
@@ -43,7 +68,7 @@ pub fn alert(s: &str) {
         MessageBoxW(
             null_mut(),
             wide(s).as_ptr(),
-            wide("ДиктоКлик").as_ptr(),
+            wide("Voxline").as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
     }
@@ -51,6 +76,9 @@ pub fn alert(s: &str) {
 pub struct Instance(HANDLE);
 impl Instance {
     pub fn new() -> Result<Self> {
+        Self::claim()?.context("Закройте Voxline перед повторной обработкой записей.")
+    }
+    fn claim() -> Result<Option<Self>> {
         unsafe {
             let h = CreateMutexW(
                 null(),
@@ -62,11 +90,28 @@ impl Instance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(h);
-                bail!(
-                    "ДиктоКлик уже запущен. Нажмите правой кнопкой на микрофон рядом с часами → Настройки."
-                )
+                return Ok(None);
             }
-            Ok(Self(h))
+            Ok(Some(Self(h)))
+        }
+    }
+    pub fn desktop(hidden: bool) -> Result<Option<Self>> {
+        // Keep the command-line queue lock separate: it must never activate the GUI.
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let instance = Self::claim()?;
+            if instance.is_some() || hidden {
+                return Ok(instance);
+            }
+            if Activation::request(ACTIVATE)? {
+                return Ok(None);
+            }
+            if Instant::now() >= until {
+                bail!(
+                    "Нет ответа от окна Voxline. Если выполняется восстановление записей, дождитесь его окончания."
+                );
+            }
+            thread::sleep(Duration::from_millis(60));
         }
     }
 }
@@ -75,6 +120,81 @@ impl Drop for Instance {
         unsafe {
             CloseHandle(self.0);
         }
+    }
+}
+
+// Private, auto-reset, per-session event. A launch during GUI startup stays pending
+// until the tray pump consumes it. It carries no text, paths or executable commands.
+struct Activation(HANDLE);
+impl Activation {
+    fn listen(name: &str) -> Result<Self> {
+        let h = unsafe { CreateEventW(null(), 0, 0, wide(name).as_ptr()) };
+        if h.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self(h))
+    }
+    fn request(name: &str) -> Result<bool> {
+        unsafe {
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide(name).as_ptr());
+            if h.is_null() {
+                return Ok(false);
+            }
+            let event = Self(h);
+            let host = FindWindowW(wide(HOST).as_ptr(), null());
+            let mut pid = 0;
+            if !host.is_null() && GetWindowThreadProcessId(host, &mut pid) != 0 && pid != 0 {
+                AllowSetForegroundWindow(pid);
+            }
+            if SetEvent(event.0) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(true)
+        }
+    }
+    fn pending(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+impl Drop for Activation {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+    #[test]
+    #[ignore = "Only run in isolated Wine or Windows test profile with VOXLINE_TEST_EXE set"]
+    fn real_secondary_process() {
+        let exe = std::env::var_os("VOXLINE_TEST_EXE").unwrap();
+        let _guard = Instance::new().unwrap();
+        let event = Activation::listen(ACTIVATE).unwrap();
+        for hidden in [false, true, false, false] {
+            let mut child = std::process::Command::new(&exe);
+            if hidden {
+                child.arg("--tray");
+            }
+            assert!(child.status().unwrap().success());
+            assert_eq!(event.pending(), !hidden);
+            assert!(!event.pending());
+        }
+    }
+    #[test]
+    fn secondary_launch_wakes_once() {
+        let name = format!("Local\\Voxline_Test_{}", std::process::id());
+        assert!(!Activation::request(&name).unwrap());
+        let owner = Activation::listen(&name).unwrap();
+        for _ in 0..3 {
+            assert!(Activation::request(&name).unwrap());
+            assert!(owner.pending());
+            assert!(!owner.pending());
+        }
+        drop(owner);
+        assert!(!Activation::request(&name).unwrap());
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -328,6 +448,7 @@ pub enum TrayEvent {
     /// последнее внешнее окно до фокуса Nata.
     MouseToggle,
     Show,
+    ShowUpdate,
     ToggleWidget,
     FloatingMoved(i32, i32),
     Quit,
@@ -335,12 +456,20 @@ pub enum TrayEvent {
 }
 enum Command {
     Tip(String),
+    Update(String, Sender<bool>),
     Usage(bool, bool, Option<i32>, Option<i32>),
     Bind(String, Sender<Result<(), String>>),
     Exit,
 }
 pub struct Tray(Sender<Command>);
 impl Tray {
+    pub fn notify_update(&self, version: &str) -> bool {
+        let (tx, rx) = mpsc::channel();
+        self.0.send(Command::Update(version.into(), tx)).is_ok()
+            // Only the background checker waits here. A popup menu can keep the
+            // tray thread busy; don't mark a queued notification as failed.
+            && rx.recv().unwrap_or(false)
+    }
     #[cfg(test)]
     pub fn disconnected() -> Self {
         Self(mpsc::channel().0)
@@ -494,7 +623,7 @@ unsafe fn pump(
     overlay: impl Fn() -> Option<OverlaySnapshot>,
 ) -> Result<()> {
     unsafe {
-        let cname = wide("NataNotificationHost");
+        let cname = wide(HOST);
         let h = GetModuleHandleW(null());
         let mut wc: WNDCLASSW = zeroed();
         wc.hInstance = h;
@@ -520,7 +649,8 @@ unsafe fn pump(
         if w.is_null() {
             return Err(std::io::Error::last_os_error().into());
         }
-        let mut tip = String::from("ДиктоКлик • готов к записи");
+        let activation = Activation::listen(ACTIVATE)?;
+        let mut tip = String::from("Voxline • готов к записи");
         let mut n = icon(w, &tip, false);
         let img = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         TASKBAR_MSG.with(|v| v.set(img));
@@ -550,6 +680,9 @@ unsafe fn pump(
         let mut floating_failed = false;
         let mut last_action = None::<(nata_windows::indicator::TrayAction, Instant)>;
         'main: loop {
+            if activation.pending() {
+                let _ = events.send(TrayEvent::Show);
+            }
             if let Some(snap) = overlay() {
                 widget_enabled = snap.0;
                 if !snap.0 {
@@ -603,6 +736,27 @@ unsafe fn pump(
                 match rx.try_recv() {
                     Ok(Command::Exit) | Err(mpsc::TryRecvError::Disconnected) => break 'main,
                     Err(mpsc::TryRecvError::Empty) => break,
+                    Ok(Command::Update(version, reply)) => {
+                        let mut notice: NOTIFYICONDATAW = zeroed();
+                        notice.cbSize = n.cbSize;
+                        notice.hWnd = w;
+                        notice.uID = n.uID;
+                        notice.uFlags = NIF_INFO;
+                        notice.dwInfoFlags = NIIF_INFO;
+                        let title = wide("Обновление Voxline");
+                        notice.szInfoTitle[..title.len()].copy_from_slice(&title);
+                        for (dst, src) in notice.szInfo.iter_mut().take(255).zip(
+                            format!(
+                                "Доступна версия {version}. Нажмите, чтобы открыть обновление."
+                            )
+                            .encode_utf16(),
+                        ) {
+                            *dst = src;
+                        }
+                        let sent =
+                            version4.is_some() && Shell_NotifyIconW(NIM_MODIFY, &notice) != 0;
+                        let _ = reply.send(sent);
+                    }
                     Ok(Command::Tip(s)) => {
                         tip = s;
                         n = icon(w, &tip, tip.contains("запись"));
@@ -675,6 +829,9 @@ unsafe fn pump(
                     }
                     last_action = Some((action, at));
                     match action {
+                        TrayAction::Update => {
+                            let _ = events.send(TrayEvent::ShowUpdate);
+                        }
                         TrayAction::Select => {
                             let _ = events.send(if tray_toggle {
                                 TrayEvent::MouseToggle
@@ -693,7 +850,13 @@ unsafe fn pump(
                                 4,
                                 wide("Начать / остановить диктовку").as_ptr(),
                             );
-                            AppendMenuW(menu, MF_STRING, 1, wide("Настройки ДиктоКлик").as_ptr());
+                            AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                1,
+                                wide("Открыть настройки Voxline").as_ptr(),
+                            );
+                            AppendMenuW(menu, MF_STRING, 5, wide("Обновление…").as_ptr());
                             AppendMenuW(
                                 menu,
                                 MF_STRING | if widget_enabled { MF_CHECKED } else { 0 },
@@ -735,6 +898,9 @@ unsafe fn pump(
                             }
                             tray_log(&format!("menu result {opt}"));
                             match opt {
+                                5 => {
+                                    let _ = events.send(TrayEvent::ShowUpdate);
+                                }
                                 4 => {
                                     let _ = events.send(TrayEvent::MouseToggle);
                                 }

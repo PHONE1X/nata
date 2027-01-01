@@ -164,7 +164,7 @@ impl Widget {
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                 class_name.as_ptr(),
-                wide("ДиктоКлик: диктовка").as_ptr(),
+                wide("Voxline: диктовка").as_ptr(),
                 WS_POPUP,
                 0,
                 0,
@@ -215,7 +215,7 @@ impl Widget {
 
             let next_title = label(
                 match title {
-                    "Готово" => "ДиктоКлик    ·    Начать диктовку",
+                    "Готово" => "Voxline    ·    Начать диктовку",
                     "● Запись" => "Идёт запись    ·    Остановить и вставить",
                     _ => title,
                 },
@@ -415,7 +415,7 @@ impl Floating {
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 class.as_ptr(),
-                wide("ДиктоКлик: микрофон").as_ptr(),
+                wide("Voxline: микрофон").as_ptr(),
                 WS_POPUP,
                 0,
                 0,

@@ -80,6 +80,7 @@ mod tests {
 pub enum TrayAction {
     Select,
     Menu,
+    Update,
 }
 pub fn tray_action(version4: bool, wparam: usize, lparam: isize) -> Option<TrayAction> {
     let v = lparam as u32;
@@ -92,6 +93,7 @@ pub fn tray_action(version4: bool, wparam: usize, lparam: isize) -> Option<TrayA
         return None;
     }
     match notification {
+        0x0405 => Some(TrayAction::Update), // NIN_BALLOONUSERCLICK, never toggle recording
         0x0202 | 0x0400 | 0x0401 => Some(TrayAction::Select),
         0x0205 | 0x007b => Some(TrayAction::Menu),
         _ => None,
@@ -109,6 +111,12 @@ mod usage_tests {
     use super::*;
     #[test]
     fn decode_v4_and_legacy() {
+        assert_eq!(
+            tray_action(true, 0, (1 << 16) | 0x405),
+            Some(TrayAction::Update)
+        );
+        assert_eq!(tray_action(false, 1, 0x405), Some(TrayAction::Update));
+        assert_eq!(tray_action(true, 0, (1 << 16) | 0x404), None);
         assert_eq!(
             tray_action(true, 0, (1 << 16) | 0x400),
             Some(TrayAction::Select)

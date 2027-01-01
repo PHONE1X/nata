@@ -172,7 +172,7 @@ fn main() {
             Ok(())
         }
         Mode::Version => {
-            println!("DiktoClick {}", env!("CARGO_PKG_VERSION"));
+            println!("Voxline {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         m => run_cli(m),

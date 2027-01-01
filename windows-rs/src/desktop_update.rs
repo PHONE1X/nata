@@ -11,6 +11,8 @@ enum Outcome {
 }
 #[derive(Default)]
 pub(super) struct UpdatePage {
+    // Dropping the sender stops the background check, even when waiting six hours.
+    _watch: Option<mpsc::Sender<()>>,
     result: Option<mpsc::Receiver<Outcome>>,
     release: Option<Release>,
     downloaded: Option<Downloaded>,
@@ -20,7 +22,62 @@ pub(super) struct UpdatePage {
     checked_prev: bool,
     applying: bool,
 }
+impl UpdatePage {
+    pub(super) fn watch(
+        ctx: egui::Context,
+        state: State,
+        tray: Arc<os::Tray>,
+        marker: PathBuf,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let mut delay = Duration::from_secs(8);
+            let mut notified = None;
+            while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(delay) {
+                let result = updater::check_latest(env!("CARGO_PKG_VERSION"));
+                if rx.try_recv() != Err(mpsc::TryRecvError::Empty) {
+                    break;
+                }
+                delay = Duration::from_secs(6 * 3600);
+                let Ok(release) = result else {
+                    delay = Duration::from_secs(1800);
+                    continue;
+                };
+                if !release.available() {
+                    continue;
+                }
+                state.lock().unwrap().available = Some(release.clone());
+                ctx.request_repaint();
+                if notified.as_ref() != Some(&release.tag)
+                    && release.notify_once(&marker, |version| tray.notify_update(version))
+                {
+                    notified = Some(release.tag);
+                }
+            }
+        });
+        Self {
+            _watch: Some(tx),
+            ..Default::default()
+        }
+    }
+}
 impl App {
+    pub(super) fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let page = &self.update_page;
+        if self.tab != 7
+            && let Some(r) = page.release.as_ref().filter(|r| r.available())
+        {
+            if ui
+                .button(format!(
+                    "Доступна Voxline {}  ·  Открыть обновление",
+                    r.version
+                ))
+                .clicked()
+            {
+                self.tab = 7;
+            }
+        }
+    }
     fn update_task(
         &mut self,
         ctx: &egui::Context,
@@ -37,6 +94,13 @@ impl App {
         });
     }
     pub(super) fn poll_update(&mut self, ctx: &egui::Context) {
+        // Never replace an in-progress selection or a downloaded executable.
+        if self.update_page.result.is_none() && self.update_page.downloaded.is_none() {
+            if let Some(release) = self.state.lock().unwrap().available.take() {
+                self.update_page.note = "Вышла новая версия Voxline.".into();
+                self.update_page.release = Some(release);
+            }
+        }
         let Some(rx) = self.update_page.result.as_ref() else {
             return;
         };
@@ -49,7 +113,7 @@ impl App {
                     self.update_page.applying = false;
                 }
                 self.update_page.result = None;
-                self.update_page.note = "Проверка обновления прервалась. Закройте и снова запустите ДиктоКлик, если она не отвечает.".into();
+                self.update_page.note = "Проверка обновления прервалась. Закройте и снова запустите Voxline, если она не отвечает.".into();
                 return;
             }
         };
@@ -68,7 +132,7 @@ impl App {
             }
             Outcome::Download(Ok(d)) => {
                 page.allow_missing_hash = false;
-                page.note=if d.installer{"Переносимого файла нет. Установщик сохранён. ДиктоКлик не будет запускать его или заменять им программу."}
+                page.note=if d.installer{"Переносимого файла нет. Установщик сохранён. Voxline не будет запускать его или заменять им программу."}
                     else if d.verified{"Файл готов. SHA-256 совпал с опубликованным. Приложение ещё не изменено."}
                     else{"Файл загружен, но для него не опубликован проверочный SHA-256. Вычисленный хеш сам по себе не подтверждает происхождение."}.into();
                 page.downloaded = Some(d);
@@ -93,7 +157,7 @@ impl App {
         }
         ui.heading("Обновление");
         ui.label(format!(
-            "Установленная версия: {}. Обновления проверяются только по вашей команде.",
+            "Установлена Voxline {}. Проверка при запуске и каждые 6 часов. Загрузка и установка — по вашему подтверждению.",
             env!("CARGO_PKG_VERSION")
         ));
         if let Some(msg) = &page.prev {
@@ -109,7 +173,7 @@ impl App {
             page.allow_missing_hash = false;
             self.update_task(
                 ctx,
-                "Проверяю стабильный релиз PHONE1X/nata…",
+                "Проверяю стабильный релиз PHONE1X/voxline…",
                 || Outcome::Check(updater::check_latest(env!("CARGO_PKG_VERSION"))),
             );
             return;
@@ -128,7 +192,7 @@ impl App {
         if let Some(a) = &r.selected {
             ui.label(format!("Выбран: {}", a.name));
         } else {
-            ui.label("Исполняемых файлов ДиктоКлик для этой версии нет.");
+            ui.label("Исполняемых файлов Voxline для этой версии нет.");
             return;
         }
         if !r.newer {
@@ -181,7 +245,7 @@ impl App {
         if ui
             .add_enabled(
                 can_apply,
-                egui::Button::new("Применить и перезапустить ДиктоКлик"),
+                egui::Button::new("Применить и перезапустить Voxline"),
             )
             .clicked()
             && !self.busy.swap(true, Ordering::AcqRel)
