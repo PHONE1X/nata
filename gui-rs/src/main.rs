@@ -16,7 +16,7 @@ use std::rc::Rc;
 fn last_message(raw: &str) -> String {
     let fields: BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once('\t')).collect();
     if fields.contains_key("empty") {
-        return "Ещё нет завершённых записей в журнале ДиктоКлик.".into();
+        return "Ещё нет завершённых записей в журнале Voxline.".into();
     }
     if fields.is_empty() {
         return raw.to_owned();
@@ -32,7 +32,7 @@ fn last_message(raw: &str) -> String {
         ("reason", "Причина"),
         ("transcript", "Результат"),
         ("recognized", "Результат"),
-        ("text", "Сводка ДиктоКлик"),
+        ("text", "Сводка Voxline"),
     ] {
         if let Some(value) = fields.get(key).filter(|v| !v.is_empty()) {
             parts.push(format!("{caption}: {value}"))
@@ -169,7 +169,7 @@ fn quick_setup(also_bind: bool, local_only: bool) -> Result<String, String> {
 fn overview() -> gtk::Box {
     let p = ui::page(
         "Обзор",
-        "ДиктоКлик · голосовая диктовка для Wayland. Открытие настроек не включает микрофон.",
+        "Voxline · голосовая диктовка для Wayland. Открытие настроек не включает микрофон.",
     );
     let g = ui::group(&p, "Последний запуск");
     let result = ui::output(&g);
@@ -281,7 +281,7 @@ fn keys() -> gtk::Box {
             g.append(&create);
             ui::note(&g,"Необязательно: создаёт ~/.config/opencode/keys/google-aistudio.key с правами 0600. Только при явном выборе, только стандартный путь. Существующий файл OpenCode останется без изменений.");
         }
-        let b = ui::action(&g, "Сохранить в ДиктоКлик");
+        let b = ui::action(&g, "Сохранить в Voxline");
         let out = ui::output(&g);
         b.connect_clicked(move|b|{
             let v=zeroize::Zeroizing::new(e.text().to_string());e.set_text("");let also=slot=="gemini" && create.is_active();
@@ -292,7 +292,7 @@ fn keys() -> gtk::Box {
                     if std::path::Path::new(&configured)!=p {return Err("Путь POLISH_KEY_FILE отличается от стандартного. Дополнительная запись отменена.".into())} Some(p)
                 } else{None};
                 let msg=runtime::set_key(slot,v.to_string())?;
-                if let Some(path)=target{match keyfile::provision(&path,&v){Ok(())=>Ok(format!("{msg}. Отдельный файл чистки создан (0600).")),Err(err)=>Err(format!("Ключ в ДиктоКлик сохранён. Отдельный файл: {err}"))}}else{Ok(msg)}
+                if let Some(path)=target{match keyfile::provision(&path,&v){Ok(())=>Ok(format!("{msg}. Отдельный файл чистки создан (0600).")),Err(err)=>Err(format!("Ключ в Voxline сохранён. Отдельный файл: {err}"))}}else{Ok(msg)}
             });
         });
     }
@@ -317,7 +317,7 @@ fn hotkey() -> gtk::Box {
         "Привязать SUPER + U",
         &["bind", "apply", "--key", "SUPER + U"],
     );
-    ui::setup_button(&g, &r, "Удалить привязку ДиктоКлик", &["bind", "remove"]);
+    ui::setup_button(&g, &r, "Удалить привязку Voxline", &["bind", "remove"]);
     ui::note(
         &g,
         "Не используется --force. Уже занятое сочетание GUI не перехватывает.",
@@ -348,7 +348,7 @@ fn checks() -> gtk::Box {
     let page=ui::page("Проверка","Рекомендации и последние события. Журнал показывается только по запросу и остаётся на устройстве.");
     let g = ui::group(&page, "Состояние установки");
     let r = ui::output(&g);
-    ui::setup_button(&g, &r, "Самопроверка ДиктоКлик", &["status"]);
+    ui::setup_button(&g, &r, "Самопроверка Voxline", &["status"]);
     let g = ui::group(&page, "Журнал");
     let r = ui::output(&g);
     ui::action(&g, "Показать последние события")
@@ -376,7 +376,7 @@ fn dictation_bar() -> gtk::Box {
     btn.set_size_request(250, 46);
     btn.add_css_class("suggested-action");
     btn.set_tooltip_text(Some(
-        "Начать или остановить диктовку мышью. При запуске из окна ДиктоКлик фокус вернётся в предыдущее окно.",
+        "Начать или остановить диктовку мышью. При запуске из окна Voxline фокус вернётся в предыдущее окно.",
     ));
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     content.set_halign(gtk::Align::Center);
@@ -467,13 +467,13 @@ fn window(app: &adw::Application) {
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
     let win = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Настройки ДиктоКлик")
+        .title("Настройки Voxline")
         .default_width(930)
         .default_height(700)
         .build();
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let head = adw::HeaderBar::new();
-    let title = adw::WindowTitle::new("ДиктоКлик", "Голосовая диктовка");
+    let title = adw::WindowTitle::new("Voxline", "Голосовая диктовка");
     head.set_title_widget(Some(&title));
     let menu = gtk::Button::from_icon_name("sidebar-show-symbolic");
     menu.set_tooltip_text(Some("Разделы настроек"));
@@ -562,7 +562,7 @@ fn preview_window(app: &adw::Application, path: String) {
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
     let win = adw::ApplicationWindow::builder()
         .application(app)
-        .title("ДиктоКлик · живой текст")
+        .title("Voxline · живой текст")
         .default_width(760)
         .default_height(220)
         .build();
@@ -639,7 +639,7 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::SUCCESS;
         }
         Some("--help" | "-h") => {
-            println!("whisper-dictate-gui [--help|--version]\nБез аргументов: открыть настройки ДиктоКлик. Эти два флага не запускают GTK, микрофон или сервисы.\n--preview FILE: окно живого предпросмотра (запускает ДиктоКлик при STREAMING=on).");
+            println!("whisper-dictate-gui [--help|--version]\nБез аргументов: открыть настройки Voxline. Эти два флага не запускают GTK, микрофон или сервисы.\n--preview FILE: окно живого предпросмотра (запускает Voxline при STREAMING=on).");
             return glib::ExitCode::SUCCESS;
         }
         Some("--preview") => {
@@ -673,7 +673,7 @@ mod tests {
     #[test]
     fn last_is_metadata_not_transcription() {
         let s = super::last_message("when\t01:00\nstt\tlocal\ntext\tСводка");
-        assert!(s.contains("Сводка ДиктоКлик: Сводка"));
+        assert!(s.contains("Сводка Voxline: Сводка"));
         assert!(!s.contains("Результат: Сводка"))
     }
     #[test]

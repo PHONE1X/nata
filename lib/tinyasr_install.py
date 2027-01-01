@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Установка локального TinyASR (ru) для Nata — одной командой/кнопкой.
+"""Установка локального TinyASR (ru) для Voxline — одной командой/кнопкой.
 
 Скачивает исходники TinyASR (dkaraush/tinyasr, GPL-3.0) закреплённого коммита,
 собирает libtinyasr.so (Rust, c-api), скачивает русскую модель en-ru-uk + VAD +
 tinypar, ставит пользовательский systemd-юнит tinyasr-stt.service на :19002.
 
-Нужны: git, cargo/rustc, gcc/base-devel, python3, ffmpeg (ffmpeg уже нужен Nata).
+Нужны: git, cargo/rustc, gcc/base-devel, python3, ffmpeg (ffmpeg уже нужен Voxline).
 Секретов не требует. Использование:
   tinyasr_install.py [install] [--port 19002] [--no-service] [--data-dir DIR]
   tinyasr_install.py status|uninstall
@@ -152,7 +152,7 @@ def download_one(data: Path, out_name: str, size: int, digest: str):
 def install_server_script(data: Path):
     src = Path(__file__).resolve().parent / "tinyasr_stt.py"
     if not src.is_file():
-        raise RuntimeError(f"Нет файла сервера {src} (повреждена установка Nata?)")
+        raise RuntimeError(f"Нет файла сервера {src} (повреждена установка Voxline?)")
     dst = data / "tinyasr_stt.py"
     shutil.copy2(src, dst)
     dst.chmod(0o755)
@@ -165,7 +165,7 @@ def unit_text(data: Path, port: int):
         env_line = f"Environment=TINYASR_PORT={port}\n"
     return f"""[Unit]
 Description=TinyASR ru STT (локальный, OpenAI-совместимый :{port})
-Documentation=https://github.com/PHONE1X/nata
+Documentation=https://github.com/PHONE1X/voxline
 After=network-online.target
 
 [Service]
@@ -248,7 +248,8 @@ def cmd_uninstall(data: Path):
         if up.is_symlink() or not up.is_file():
             raise RuntimeError("Нестандартный unit: отказ от автоматического удаления.")
         lines = up.read_text().splitlines()
-        if ("Documentation=https://github.com/PHONE1X/nata" not in lines or
+        if (not {"Documentation=https://github.com/PHONE1X/voxline",
+                 "Documentation=https://github.com/PHONE1X/nata"}.intersection(lines) or
                 f"WorkingDirectory={data}" not in lines):
             raise RuntimeError("Unit не совпадает с этой установкой. Служба и файлы не изменены.")
         if not shutil.which("systemctl"):

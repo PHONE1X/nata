@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=DiktoClick Setup (terminal)
-Name[ru]=ДиктоКлик: настройка (терминал)
+Name=Voxline Setup (terminal)
+Name[ru]=Voxline: настройка (терминал)
 Comment=Terminal setup for voice dictation
 Exec=whisper-dictate-setup --tui
 Icon=audio-input-microphone
