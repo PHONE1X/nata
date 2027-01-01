@@ -290,7 +290,7 @@ function wd_selftest
         if test "$want" = cpu
             wd_t_ok "whisper на процессоре (выбрано в настройках)"
         else
-            wd_t_warn "ускоритель $want не установлен, whisper считает на процессоре: ДиктоКлик → Распознавание → Ускоритель"
+            wd_t_warn "ускоритель $want не установлен, whisper считает на процессоре: Voxline → Распознавание → Ускоритель"
         end
     end
     set -l mdir (wd_model_dir)

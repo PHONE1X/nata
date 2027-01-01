@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=DiktoClick
-Name[ru]=ДиктоКлик
+Name=Voxline
+Name[ru]=Voxline
 GenericName=Voice dictation
 GenericName[ru]=Голосовой ввод
 Comment=Voice dictation: local TinyASR/GigaAM, Gemini or local rules polish, keys, hotkey
@@ -9,6 +9,6 @@ Comment[ru]=Голосовая диктовка: локальный TinyASR/Giga
 Exec=whisper-dictate-gui
 Icon=io.github.phone1x.Nata
 Categories=AudioVideo;Audio;
-Keywords=dictate;whisper;tinyasr;gigaam;speech;voice;диктовка;голос;ната;ДиктоКлик;
+Keywords=dictate;whisper;tinyasr;gigaam;speech;voice;диктовка;голос;ната;Voxline;
 StartupNotify=true
 Terminal=false

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=DiktoClick
-Name[ru]=ДиктоКлик · Диктовка
+Name=Voxline
+Name[ru]=Voxline · Диктовка
 GenericName=Dictation settings
 GenericName[ru]=Настройки диктовки
 Comment=Configure dictation, microphone and hotkey
@@ -9,6 +9,6 @@ Comment[ru]=Настроить распознавание, звук и горя�
 Exec=@NATA_EXEC@
 Icon=io.github.phone1x.Nata
 Categories=AudioVideo;Audio;
-Keywords=ната;ДиктоКлик;диктовка;микрофон;whisper;GigaAM;TinyASR;RUPunct;
+Keywords=ната;Voxline;диктовка;микрофон;whisper;GigaAM;TinyASR;RUPunct;
 Terminal=false
 StartupNotify=true

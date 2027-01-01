@@ -1,4 +1,4 @@
-# Nata · Настройки для Wayland
+# Voxline · Настройки для Wayland
 
 Нативное окно на Rust, GTK4 и libadwaita. Основной процесс диктовки, PipeWire, существующие бинды и Quickshell не заменяются. Артефакт — **исходники GUI**, не новая реализация STT. Режимы **распознать речь** и **очистить готовый текст** независимы.
 
@@ -7,7 +7,7 @@
 Нужны Rust stable с Cargo (целевой компилятор 1.100), компоновщик, pkg-config, системные GTK4 ≥4.6 и libadwaita ≥1.2. Установщик использует Python ≥3.11 (GUI не использует Python; действующий setup Nata, как и прежде, может вызывать Python/Fish).
 
 ```sh
-cd ~/WORKSPACE/projects/nata/gui-rs
+cd voxline/gui-rs
 rustc --version
 pkg-config --modversion gtk4 libadwaita-1
 cargo build --release --locked
@@ -28,7 +28,7 @@ python3 install.py
 
 ## Контракт интеграции
 
-Сверено с [PHONE1X/nata, no-translate, 8c9625a](https://github.com/PHONE1X/nata/tree/8c9625aea03c0bfefb64be7bd1799fbbedda12af) (GTK-файл ровно 704 строки), [common.fish](https://github.com/PHONE1X/nata/blob/8c9625aea03c0bfefb64be7bd1799fbbedda12af/lib/common.fish), [CLI setup](https://github.com/PHONE1X/nata/blob/8c9625aea03c0bfefb64be7bd1799fbbedda12af/bin/whisper-dictate-setup). Обычная ветка master отличается (в частности, автонастройка облака имеет другую форму). Не подменяйте локальную версию этих файлов публичной.
+Сверено с [PHONE1X/voxline, no-translate, 8c9625a](https://github.com/PHONE1X/voxline/tree/8c9625aea03c0bfefb64be7bd1799fbbedda12af) (GTK-файл ровно 704 строки), [common.fish](https://github.com/PHONE1X/voxline/blob/8c9625aea03c0bfefb64be7bd1799fbbedda12af/lib/common.fish), [CLI setup](https://github.com/PHONE1X/voxline/blob/8c9625aea03c0bfefb64be7bd1799fbbedda12af/bin/whisper-dictate-setup). Обычная ветка master отличается (в частности, автонастройка облака имеет другую форму). Не подменяйте локальную версию этих файлов публичной.
 
 * **Обзор:** `setup last` автоматически читает сведения о последней диктовке. `text` стандартного helper — описание того, *как* распознавали, не содержание диктовки. Бэкенд, время, длительность и причина отказа отображаются при наличии; дословный текст — только если helper вернул отдельное поле recognized/transcript. Не сохраняем копии диктовки. `plan` читает план; `auto local` / `auto cloud` выполняются только после явного подтверждения. Эти команды самого Nata могут загружать большие модели, менять настройки и запрашивать установку ускорителя.
 * **Распознавание:** GigaAM v3 / TinyASR, локальный whisper.cpp, OpenRouter. Рядом с каждым сервером отдельные команды `systemctl --user status|start|stop` для `gigaam-stt.service` / `tinyasr-stt.service` и HTTP GET `/health` по loopback. Успешный TCP без подтверждённого HTTP явно отличается от HTTP 2xx. Это не пробная диктовка. GUI не устанавливает, не включает и не запускает юниты автоматически. Локальная кнопка записывает только CLOUD_URL. Если исходный локальный адрес включал путь, он сохраняется в поле; если нет, не догадались за вас, что это /v1 или /transcribe. Полный путь должен совпадать с контрактом установленного движка и сервера. Выбор OpenRouter с согласием на облако записывает STT=openrouter:ID и официальный HTTPS endpoint. Локальный whisper выставляет STT=local; ускоритель/папка/модель сохраняются отдельно. Системный выбор доступных ускорителей не является установкой пакета. Скачивание ggml/VAD выполняется штатным helper только по нажатию. Для OpenRouter можно обновить список моделей или ввести ID.

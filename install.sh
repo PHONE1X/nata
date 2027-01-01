@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Ветка, из которой ставится Nata. Этот файл живёт в ветке no-translate —
+# Ветка, из которой ставится Voxline. Этот файл живёт в ветке no-translate —
 # версии без перевода и без режима текста, поэтому по умолчанию ставится
 # именно она. Поставить обычную (master):  NATA_BRANCH=master bash install.sh
 BRANCH="${NATA_BRANCH:-no-translate}"
@@ -13,6 +13,6 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo ":: клонирую ветку $BRANCH"
-git clone --depth 1 --branch "$BRANCH" https://github.com/PHONE1X/nata.git "$tmp/nata"
+git clone --depth 1 --branch "$BRANCH" https://github.com/PHONE1X/voxline.git "$tmp/nata"
 cd "$tmp/nata/packaging/nata"
 makepkg -si
