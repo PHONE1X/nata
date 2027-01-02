@@ -347,8 +347,8 @@ unsafe extern "system" fn mic_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     GetClientRect(hwnd, &mut area);
                     let phase = data.as_ref().map(|d| d.phase).unwrap_or(MicPhase::Ready);
                     let (bg, title) = match phase {
-                        MicPhase::Ready => (0x00D6E462, "● Диктовать"),
-                        MicPhase::Recording => (0x007A83FF, "■ Стоп"),
+                        MicPhase::Ready => (0x00D6E462, "Диктовать"),
+                        MicPhase::Recording => (0x007A83FF, "Стоп"),
                         MicPhase::Processing => (0x00605032, "… Распознавание"),
                     };
                     let brush = CreateSolidBrush(bg);

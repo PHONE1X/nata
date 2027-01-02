@@ -84,6 +84,7 @@ mod tests {
                 };
                 app.state.lock().unwrap().phase = phase.into();
                 let mut input = egui::RawInput {
+                    system_theme: Some(egui::Theme::Light),
                     screen_rect: Some(viewport),
                     ..Default::default()
                 };
@@ -94,6 +95,8 @@ mod tests {
                     .native_pixels_per_point = Some(scale);
                 let _ = ctx.run(input.clone(), |ctx| app.draw(ctx));
                 let frame = ctx.run(input, |ctx| app.draw(ctx));
+                assert!(ctx.style().visuals.dark_mode);
+                assert_eq!(ctx.style().visuals.panel_fill, PAPER);
                 let mut seen = Vec::new();
                 for shape in &frame.shapes {
                     if let egui::Shape::Text(t) = &shape.shape {
@@ -131,6 +134,17 @@ mod tests {
 }
 
 pub(super) fn configure(ctx: &egui::Context) {
+    // The panels have fixed dark backgrounds. Never switch text to a light-theme
+    // palette when Windows reports its system preference after the first frame.
+    ctx.set_theme(egui::Theme::Dark);
+    let mic = eframe::icon_data::from_png_bytes(include_bytes!("../assets/mic.png"))
+        .expect("bundled Voxline icon");
+    let pixels = egui::ColorImage::from_rgba_unmultiplied(
+        [mic.width as usize, mic.height as usize],
+        &mic.rgba,
+    );
+    let texture = ctx.load_texture("voxline", pixels, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("voxline-brand"), texture));
     let mut fonts = egui::FontDefinitions::default();
     if let Some(data) = env::var_os("WINDIR")
         .and_then(|root| fs::read(PathBuf::from(root).join("Fonts/segoeui.ttf")).ok())
@@ -158,8 +172,8 @@ pub(super) fn configure(ctx: &egui::Context) {
     v.widgets.inactive.weak_bg_fill = Color::from_rgb(48, 63, 82);
     v.widgets.hovered.weak_bg_fill = Color::from_rgb(62, 82, 103);
     v.widgets.hovered.bg_stroke.color = MINT;
-    ctx.set_visuals(v);
-    ctx.style_mut(|s| {
+    ctx.all_styles_mut(|s| {
+        s.visuals = v.clone();
         s.spacing.item_spacing = vec2(9., 8.);
         s.spacing.interact_size.y = 31.;
         s.spacing.button_padding = vec2(11., 6.);
@@ -175,6 +189,13 @@ pub(super) fn configure(ctx: &egui::Context) {
     });
 }
 
+fn logo(ctx: &egui::Context, size: f32) -> egui::Image<'static> {
+    let texture = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("voxline-brand")))
+        .expect("configured UI");
+    egui::Image::new((texture.id(), vec2(size, size)))
+}
+
 fn navigation(ctx: &egui::Context, tab: &mut usize) -> egui::Rect {
     let compact = ctx.screen_rect().width() < 640.;
     let low = ctx.screen_rect().height() < 490.;
@@ -186,17 +207,7 @@ fn navigation(ctx: &egui::Context, tab: &mut usize) -> egui::Rect {
             ui.spacing_mut().item_spacing.y = if low { 2. } else { 5. };
             ui.add_space(if low { 3. } else { 12. });
             ui.horizontal(|ui| {
-                if !compact {
-                    let (r, _) = ui.allocate_exact_size(vec2(24., 24.), egui::Sense::hover());
-                    for (i, h) in [7., 15., 23., 13., 6.].iter().enumerate() {
-                        let c = r.center() + vec2((i as f32 - 2.) * 5., 0.);
-                        ui.painter().rect_filled(
-                            egui::Rect::from_center_size(c, vec2(3., *h)),
-                            2.,
-                            MINT,
-                        );
-                    }
-                }
+                ui.add(logo(ctx, if compact || low { 23. } else { 30. }));
                 ui.label(
                     RichText::new("Voxline")
                         .strong()
@@ -256,18 +267,22 @@ fn transport(ui: &mut Ui, phase: &str, hotkey: &str, locked: bool, can_save: boo
     ui.horizontal(|ui| {
         let w = ui.available_width();
         let show_key = w >= 465.;
+        let text = RichText::new(label)
+            .size(if w < 350. { 14. } else { 16. })
+            .strong()
+            .color(INK);
+        let button = if can_click && phase != "Идёт запись" && w >= 335. {
+            egui::Button::image_and_text(logo(ui.ctx(), 24.), text)
+        } else {
+            egui::Button::new(text)
+        };
         let rec = ui
             .add_enabled(
                 can_click && !locked,
-                egui::Button::new(
-                    RichText::new(label)
-                        .size(if w < 350. { 14. } else { 16. })
-                        .strong()
-                        .color(INK),
-                )
-                .fill(color)
-                .corner_radius(8.)
-                .min_size(vec2((w - 116.).clamp(120., 228.), 42.)),
+                button
+                    .fill(color)
+                    .corner_radius(8.)
+                    .min_size(vec2((w - 116.).clamp(120., 228.), 42.)),
             )
             .on_hover_text("Вернуть фокус в предыдущее окно и переключить запись");
         if show_key {
