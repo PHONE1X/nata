@@ -1,24 +1,26 @@
-# Voxline
+<p align="center"><img src="gui-rs/data/io.github.phone1x.Nata.svg" width="84" alt=""></p>
+<h1 align="center">Voxline</h1>
+<p align="center"><strong>Голосовая диктовка для Windows и Linux</strong><br>Говорите — текст появляется там, где стоит курсор.</p>
+<p align="center"><a href="https://github.com/PHONE1X/voxline/releases/download/v0.3.2/Voxline-Setup-0.3.2.exe"><strong>Скачать для Windows</strong></a> · <a href="#linux">Установить на Linux</a> · <a href="docs/screenshots/README.md">Все скриншоты</a></p>
 
-**Голосовая диктовка для Linux / Wayland.** Нажал `SUPER + U` — говоришь, нажал ещё раз — текст вставляется в активное окно. Работает полностью локально: от записи звука до распознавания и чистки текста. Ключи и интернет нужны только для необязательных облачных режимов.
+| Windows 10/11 x64 · 0.3.2 | Linux / Wayland · 0.1.2 |
+|:---:|:---:|
+| [![Voxline в Windows — обзор и кнопка диктовки](docs/screenshots/windows-overview.png)](docs/screenshots/README.md#windows) | [![Voxline в Linux — обзор и настройка](docs/screenshots/linux-overview.png)](docs/screenshots/README.md#linux) |
+| `Ctrl + Alt + U` или микрофон в трее | `Super + U` или кнопка в окне |
 
-Ветка **`no-translate`** — актуальная версия без перевода и без «эмоциональных» режимов: распознанный русский текст вставляется как есть. В `master` лежит старая версия с переводом/эмодзи.
+Поставьте курсор в поле ввода. Нажмите сочетание клавиш, скажите фразу и нажмите ещё раз. **TinyASR распознаёт речь на компьютере**. Для локальной диктовки не нужны облачные ключи.
 
-**Windows 10/11 x64:** [Скачать Voxline 0.3.1](https://github.com/PHONE1X/voxline/releases/download/v0.3.1/Voxline-Setup-0.3.1.exe) · [Инструкция и исходники](https://github.com/PHONE1X/voxline/tree/windows-port/windows-rs). TinyASR встроен: установите программу, откройте Блокнот и нажмите `Ctrl+Alt+U` до и после фразы. На вкладке «Управление» можно включить плавающий микрофон.
+## Windows
 
-Voxline — новое имя ДиктоКлика (Nata). С версии 0.3.0 и более ранних версий переходите через установщик выше: он обновит ярлыки и сохранит настройки. Последующие обновления доступны в приложении.
+[Скачайте установщик 0.3.2](https://github.com/PHONE1X/voxline/releases/download/v0.3.2/Voxline-Setup-0.3.2.exe). TinyASR уже внутри. Плавающий микрофон включается в разделе «Управление». Повторный запуск с ярлыка открывает настройки.
 
----
+Из версии 0.3.1 перейдите в «Обновление» → «Проверить обновления». Для более ранних версий закройте программу через меню трея и установите новую поверх старой.
 
-## Скриншоты
+[Инструкция для Windows](https://github.com/PHONE1X/voxline/tree/windows-port/windows-rs) · [Релизы и контрольные суммы](https://github.com/PHONE1X/voxline/releases/latest)
 
-| Обзор | Распознавание |
-|---|---|
-| ![Обзор](docs/screenshots/overview.png) | ![Распознавание](docs/screenshots/recognition.png) |
-| **Чистка текста и обучение правил** | **API-ключи** |
-| ![Чистка текста](docs/screenshots/polish.png) | ![API-ключи](docs/screenshots/keys.png) |
+## Linux
 
----
+Для Arch и CachyOS — [установка и настройка](#быстрый-старт). Основная ветка `no-translate` вставляет текст без перевода и смены стиля. Ниже описаны настройки Linux.
 
 ## Возможности
 
@@ -78,15 +80,15 @@ python3 install.py
 2. соберёт `libtinyasr.so` (нужны `rust/cargo`, `git`, `ffmpeg`, `base-devel`);
 3. поставит и запустит пользовательский сервис `tinyasr-stt.service` на `127.0.0.1:19002`;
 4. выберет TinyASR для распознавания;
-5. сохранит локальные правила, если они уже выбраны; иначе отключит чистку. Gemini включается отдельно;
+5. установит RUPunct Small (~30 МБ) и включит локальную пунктуацию. Если она недоступна, останутся уже выбранные правила либо текст без чистки;
 6. по желанию привяжет `SUPER+U`.
 
-То же из терминала:
+Установка локальных компонентов из терминала:
 
 ```bash
 whisper-dictate-setup tinyasr install      # установить и запустить локальный TinyASR
 whisper-dictate-setup tinyasr status
-whisper-dictate-setup tinyasr uninstall    # удалить службу; каталог с весами не удаляется
+whisper-dictate-setup rupunct install      # установить локальную пунктуацию
 ```
 
 Ключи не обязательны для локального TinyASR. Если хочется Gemini-чистку или облачный STT без локального сервера — в GUI на страницах «API-ключи» / «Чистка текста» есть кнопки-ссылки:
@@ -249,7 +251,7 @@ etc/        системный dictate.conf с примерами настрое
 share/      desktop-файлы, шаблон secrets.env, виджеты Quickshell
 packaging/  PKGBUILD для nata
 tests/      tests/run.fish + tests/cloud (песочница Voxline без экрана/облака)
-docs/       ARCHITECTURE.md, старые скриншоты
+docs/       ARCHITECTURE.md, галерея скриншотов
 ```
 
 ---

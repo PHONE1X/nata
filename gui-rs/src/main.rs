@@ -374,6 +374,7 @@ fn dictation_bar() -> gtk::Box {
 
     let btn = gtk::Button::new();
     btn.set_size_request(250, 46);
+    btn.add_css_class("voxline-record");
     btn.add_css_class("suggested-action");
     btn.set_tooltip_text(Some(
         "Начать или остановить диктовку мышью. При запуске из окна Voxline фокус вернётся в предыдущее окно.",
@@ -465,16 +466,33 @@ fn window(app: &adw::Application) {
         return;
     }
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+    let style = gtk::CssProvider::new();
+    style.load_from_data("
+        button.voxline-record.suggested-action { background-color: #62e4d6; color: #10212e; }
+        button.voxline-record.destructive-action { background-color: #ff837a; color: #10212e; }
+    ");
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(&display, &style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
     let win = adw::ApplicationWindow::builder()
         .application(app)
         .title("Настройки Voxline")
+        .icon_name("io.github.phone1x.Nata")
         .default_width(930)
         .default_height(700)
         .build();
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let head = adw::HeaderBar::new();
     let title = adw::WindowTitle::new("Voxline", "Голосовая диктовка");
-    head.set_title_widget(Some(&title));
+    let brand = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+    let svg = glib::Bytes::from_static(include_bytes!("../data/io.github.phone1x.Nata.svg"));
+    if let Ok(texture) = gtk::gdk::Texture::from_bytes(&svg) {
+        let icon = gtk::Image::from_paintable(Some(&texture));
+        icon.set_pixel_size(32);
+        brand.append(&icon);
+    }
+    brand.append(&title);
+    head.set_title_widget(Some(&brand));
     let menu = gtk::Button::from_icon_name("sidebar-show-symbolic");
     menu.set_tooltip_text(Some("Разделы настроек"));
     head.pack_start(&menu);

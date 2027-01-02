@@ -4,6 +4,6 @@ Name=Voxline Setup (terminal)
 Name[ru]=Voxline: настройка (терминал)
 Comment=Terminal setup for voice dictation
 Exec=whisper-dictate-setup --tui
-Icon=audio-input-microphone
+Icon=io.github.phone1x.Nata
 Categories=Settings;ConsoleOnly;
 Terminal=true
